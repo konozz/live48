@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/grafov/m3u8"
@@ -84,19 +85,22 @@ var getCmd = &cobra.Command{
 		}
 
 		fmt.Fprintf(cmd.OutOrStdout(), "Downloading %d segments to %s\n", len(sliceURLs), outputDir)
-		tsFiles, err := downloadSegments(ctx, sliceURLs, outputDir, getConcurrency)
+		tsFiles, err := downloadSegments(ctx, sliceURLs, outputDir, getConcurrency, cmd.OutOrStdout())
 		if err != nil {
 			return err
 		}
 
 		mp4Path := filepath.Join(outputDir, outputBase+".mp4")
 		mp3Path := filepath.Join(outputDir, outputBase+".mp3")
+		fmt.Fprintf(cmd.OutOrStdout(), "Merging TS segments into %s\n", mp4Path)
 		if err := mergeTSToMP4(ctx, tsFiles, mp4Path); err != nil {
 			return err
 		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Cleaning up TS segments\n")
 		if err := cleanupFiles(tsFiles); err != nil {
 			return err
 		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Extracting audio to %s\n", mp3Path)
 		if err := extractMP3(ctx, mp4Path, mp3Path); err != nil {
 			return err
 		}
@@ -105,9 +109,11 @@ var getCmd = &cobra.Command{
 		assPath := filepath.Join(outputDir, outputBase+".danmaku.ass")
 		danmakuMP4Path := filepath.Join(outputDir, outputBase+".danmaku.mp4")
 		if info.msgURL != "" {
+			fmt.Fprintf(cmd.OutOrStdout(), "Downloading danmaku to %s\n", lrcPath)
 			if err := downloadFile(ctx, info.msgURL, lrcPath); err != nil {
 				return err
 			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Generating danmaku subtitles at %s\n", assPath)
 			comments, err := parseLRC(lrcPath)
 			if err != nil {
 				return err
@@ -116,6 +122,7 @@ var getCmd = &cobra.Command{
 				return err
 			}
 			if !getNoDanmaku {
+				fmt.Fprintf(cmd.OutOrStdout(), "Burning danmaku subtitles into %s\n", danmakuMP4Path)
 				if err := burnDanmaku(ctx, mp4Path, assPath, danmakuMP4Path); err != nil {
 					return err
 				}
@@ -267,12 +274,22 @@ func sanitizePathName(name string) string {
 	return strings.TrimSpace(replacer.Replace(name))
 }
 
-func downloadSegments(ctx context.Context, urls []string, outputDir string, concurrency int) ([]string, error) {
+func downloadSegments(ctx context.Context, urls []string, outputDir string, concurrency int, out io.Writer) ([]string, error) {
 	concurrency = max(1, concurrency)
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(concurrency)
 
 	paths := make([]string, len(urls))
+	total := len(urls)
+	progress := 0
+	var progressMu sync.Mutex
+	printDownloaded := func(filename string) {
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		progress++
+		fmt.Fprintf(out, "[%d/%d] Downloaded %s\n", progress, total, filename)
+	}
+
 	for i, rawURL := range urls {
 		i := i
 		rawURL := rawURL
@@ -292,7 +309,11 @@ func downloadSegments(ctx context.Context, urls []string, outputDir string, conc
 		}
 
 		g.Go(func() error {
-			return downloadFile(ctx, rawURL, filePath)
+			if err := downloadFile(ctx, rawURL, filePath); err != nil {
+				return err
+			}
+			printDownloaded(filename)
+			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
