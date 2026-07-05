@@ -3,7 +3,6 @@ package cmd
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -21,6 +20,7 @@ import (
 
 	"github.com/grafov/m3u8"
 	"github.com/spf13/cobra"
+	pocket "github.com/zyfy29/pocketgo"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -29,20 +29,6 @@ type liveInfo struct {
 	msgURL    string
 	userName  string
 	startTime time.Time
-}
-
-type getLiveOneResp struct {
-	Status  int    `json:"status"`
-	Success bool   `json:"success"`
-	Message string `json:"message"`
-	Content struct {
-		PlayStreamPath string `json:"playStreamPath"`
-		MsgFilePath    string `json:"msgFilePath"`
-		Ctime          string `json:"ctime"`
-		User           struct {
-			UserName string `json:"userName"`
-		} `json:"user"`
-	} `json:"content"`
 }
 
 var (
@@ -148,34 +134,21 @@ func init() {
 }
 
 func fetchLiveInfo(ctx context.Context, liveID string) (liveInfo, error) {
-	reqBody := strings.NewReader(fmt.Sprintf(`{"liveId":%q}`, liveID))
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://msg48.org/api/live/getLiveOne", reqBody)
-	if err != nil {
-		return liveInfo{}, err
+	token := os.Getenv("POCKET_TOKEN")
+	pa := os.Getenv("POCKET_PA")
+	if token == "" || pa == "" {
+		return liveInfo{}, fmt.Errorf("POCKET_TOKEN and POCKET_PA must both be set")
 	}
-	req.Header.Set("Content-Type", "application/json")
 
-	resp, err := http.DefaultClient.Do(req)
+	client := pocket.NewClient(token, 0, nil, pa)
+	liveResp, err := client.GetLiveInfo(liveID)
 	if err != nil {
 		return liveInfo{}, fmt.Errorf("get live info: %w", err)
 	}
-	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return liveInfo{}, fmt.Errorf("read live info response: %w", err)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return liveInfo{}, fmt.Errorf("get live info failed: status %d, body: %s", resp.StatusCode, string(body))
-	}
-
-	var liveResp getLiveOneResp
-	if err := json.Unmarshal(body, &liveResp); err != nil {
-		return liveInfo{}, fmt.Errorf("decode live info response: %w", err)
-	}
-	playlistURL := liveResp.Content.PlayStreamPath
+	playlistURL := liveResp.PlayStreamPath
 	if !strings.HasSuffix(playlistURL, "m3u8") {
-		return liveInfo{}, fmt.Errorf("live info response does not contain an m3u8 playlist: %s", string(body))
+		return liveInfo{}, fmt.Errorf("live info response does not contain an m3u8 playlist: %s", playlistURL)
 	}
 
 	sliceURLs, err := fetchPlaylistSegments(ctx, playlistURL)
@@ -183,9 +156,9 @@ func fetchLiveInfo(ctx context.Context, liveID string) (liveInfo, error) {
 		return liveInfo{}, err
 	}
 
-	unixMilli, err := strconv.ParseInt(liveResp.Content.Ctime, 10, 64)
+	unixMilli, err := strconv.ParseInt(liveResp.Ctime, 10, 64)
 	if err != nil {
-		return liveInfo{}, fmt.Errorf("parse ctime %q: %w", liveResp.Content.Ctime, err)
+		return liveInfo{}, fmt.Errorf("parse ctime %q: %w", liveResp.Ctime, err)
 	}
 	beijing, err := time.LoadLocation("Asia/Shanghai")
 	if err != nil {
@@ -194,8 +167,8 @@ func fetchLiveInfo(ctx context.Context, liveID string) (liveInfo, error) {
 
 	return liveInfo{
 		sliceURLs: sliceURLs,
-		msgURL:    liveResp.Content.MsgFilePath,
-		userName:  liveResp.Content.User.UserName,
+		msgURL:    liveResp.MsgFilePath,
+		userName:  liveResp.User.UserName,
 		startTime: time.UnixMilli(unixMilli).In(beijing),
 	}, nil
 }
