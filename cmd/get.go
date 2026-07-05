@@ -242,7 +242,7 @@ func outputBaseName(userName string, startTime time.Time, liveID string, testMod
 	if userName == "" {
 		userName = "unknown"
 	}
-	base := fmt.Sprintf("%s-%s-%s", userName, startTime.Format("060102-15:04"), liveID)
+	base := fmt.Sprintf("%s-%s-%s", userName, startTime.Format("060102-1504"), liveID)
 	if testMode {
 		base += "-test"
 	}
