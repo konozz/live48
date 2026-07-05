@@ -20,6 +20,7 @@ var rootCmd = &cobra.Command{
 
 // Execute runs the root command.
 func Execute() {
+	rootCmd.SetArgs(normalizeArgs(os.Args[1:]))
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -28,4 +29,15 @@ func Execute() {
 
 func init() {
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file")
+}
+
+func normalizeArgs(args []string) []string {
+	normalized := make([]string, len(args))
+	copy(normalized, args)
+	for i, arg := range normalized {
+		if arg == "-test" {
+			normalized[i] = "--test"
+		}
+	}
+	return normalized
 }
