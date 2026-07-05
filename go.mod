@@ -1,4 +1,4 @@
-module live48
+module github.com/zyfy29/live48
 
 go 1.26.3
 

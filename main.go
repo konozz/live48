@@ -1,6 +1,6 @@
 package main
 
-import "live48/cmd"
+import "github.com/zyfy29/live48/cmd"
 
 func main() {
 	cmd.Execute()
