@@ -247,25 +247,18 @@ func sanitizePathName(name string) string {
 	return strings.TrimSpace(replacer.Replace(name))
 }
 
+type pendingSegment struct {
+	url      string
+	path     string
+	filename string
+}
+
 func downloadSegments(ctx context.Context, urls []string, outputDir string, concurrency int, out io.Writer) ([]string, error) {
 	concurrency = max(1, concurrency)
-	g, ctx := errgroup.WithContext(ctx)
-	g.SetLimit(concurrency)
 
 	paths := make([]string, len(urls))
-	total := len(urls)
-	progress := 0
-	var progressMu sync.Mutex
-	printDownloaded := func(filename string) {
-		progressMu.Lock()
-		defer progressMu.Unlock()
-		progress++
-		fmt.Fprintf(out, "[%d/%d] Downloaded %s\n", progress, total, filename)
-	}
-
+	var pending []pendingSegment
 	for i, rawURL := range urls {
-		i := i
-		rawURL := rawURL
 		parsedURL, err := url.Parse(rawURL)
 		if err != nil {
 			return nil, fmt.Errorf("parse segment url %q: %w", rawURL, err)
@@ -280,12 +273,33 @@ func downloadSegments(ctx context.Context, urls []string, outputDir string, conc
 		if _, err := os.Stat(filePath); err == nil {
 			continue
 		}
+		pending = append(pending, pendingSegment{url: rawURL, path: filePath, filename: filename})
+	}
 
+	total := len(urls)
+	skipped := total - len(pending)
+	if skipped > 0 {
+		fmt.Fprintf(out, "Skipping %d segments already downloaded\n", skipped)
+	}
+
+	// Count the skipped segments as done so the progress counter reaches total.
+	progress := skipped
+	var progressMu sync.Mutex
+	printDownloaded := func(filename string) {
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		progress++
+		fmt.Fprintf(out, "[%d/%d] Downloaded %s\n", progress, total, filename)
+	}
+
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(concurrency)
+	for _, segment := range pending {
 		g.Go(func() error {
-			if err := downloadFile(ctx, rawURL, filePath); err != nil {
+			if err := downloadFile(ctx, segment.url, segment.path); err != nil {
 				return err
 			}
-			printDownloaded(filename)
+			printDownloaded(segment.filename)
 			return nil
 		})
 	}
