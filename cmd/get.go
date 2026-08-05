@@ -128,7 +128,7 @@ var getCmd = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(getCmd)
-	getCmd.Flags().IntVarP(&getConcurrency, "concurrency", "c", 10, "number of ts segments to download concurrently")
+	getCmd.Flags().IntVarP(&getConcurrency, "concurrency", "c", 100, "number of ts segments to download concurrently")
 	getCmd.Flags().BoolVar(&getTestMode, "test", false, "test mode: download only the first 10 ts segments and add -test to output names")
 	getCmd.Flags().BoolVar(&getNoDanmaku, "no-danmaku", false, "save danmaku files without burning them into the mp4")
 }
