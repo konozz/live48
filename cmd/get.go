@@ -591,7 +591,7 @@ func burnDanmaku(ctx context.Context, mp4Path string, assPath string, outputPath
 		"-loglevel", "error",
 		"-y",
 		"-i", filepath.Base(mp4Path),
-		"-vf", "ass="+filepath.Base(filterASSPath),
+		"-vf", "ass=filename="+filepath.Base(filterASSPath),
 		"-c:v", "libx264",
 		"-crf", "20",
 		"-preset", "medium",
