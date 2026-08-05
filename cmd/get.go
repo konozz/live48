@@ -77,7 +77,7 @@ var getCmd = &cobra.Command{
 		}
 
 		mp4Path := filepath.Join(outputDir, outputBase+".mp4")
-		mp3Path := filepath.Join(outputDir, outputBase+".mp3")
+		audioPath := filepath.Join(outputDir, outputBase+".m4a")
 		fmt.Fprintf(cmd.OutOrStdout(), "Merging TS segments into %s\n", mp4Path)
 		if err := mergeTSToMP4(ctx, tsFiles, mp4Path); err != nil {
 			return err
@@ -86,8 +86,8 @@ var getCmd = &cobra.Command{
 		if err := cleanupFiles(tsFiles); err != nil {
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "Extracting audio to %s\n", mp3Path)
-		if err := extractMP3(ctx, mp4Path, mp3Path); err != nil {
+		fmt.Fprintf(cmd.OutOrStdout(), "Extracting audio to %s\n", audioPath)
+		if err := extractAudio(ctx, mp4Path, audioPath); err != nil {
 			return err
 		}
 
@@ -115,7 +115,7 @@ var getCmd = &cobra.Command{
 			}
 		}
 
-		fmt.Fprintf(cmd.OutOrStdout(), "MP4: %s\nMP3: %s\n", mp4Path, mp3Path)
+		fmt.Fprintf(cmd.OutOrStdout(), "MP4: %s\nAudio: %s\n", mp4Path, audioPath)
 		if info.msgURL != "" {
 			fmt.Fprintf(cmd.OutOrStdout(), "LRC: %s\nASS: %s\n", lrcPath, assPath)
 			if !getNoDanmaku {
@@ -383,17 +383,17 @@ func mergeTSToMP4(ctx context.Context, tsFiles []string, mp4Path string) error {
 	return nil
 }
 
-func extractMP3(ctx context.Context, mp4Path string, mp3Path string) error {
+func extractAudio(ctx context.Context, mp4Path string, audioPath string) error {
 	cmd := exec.CommandContext(ctx, "ffmpeg",
 		"-i", mp4Path,
 		"-vn",
-		"-q:a", "0",
 		"-map", "a",
-		mp3Path,
+		"-c:a", "copy",
+		audioPath,
 		"-y",
 	)
 	if output, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("extract mp3: %w, output: %s", err, string(output))
+		return fmt.Errorf("extract audio: %w, output: %s", err, string(output))
 	}
 	return nil
 }
