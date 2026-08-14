@@ -6,6 +6,7 @@ The work is split into two commands:
 
 - `list` lists recent live records for an owner
 - `get` downloads the audio track and raw danmaku `.lrc`
+- `watch` monitors owners and downloads newly available lives
 - `burn` turns that `.lrc` into an `.ass` subtitle file and burns it into the video
 
 ## Requirements
@@ -72,6 +73,14 @@ go run . get <liveid> --test
 ```
 
 Pass `--test` to `burn` as well to work on a `-test` download.
+
+Watch multiple owners and download new lives:
+
+```sh
+go run . watch --interval 10s --initial 3 <ownerid1>,<ownerid2>
+```
+
+`watch` stores progress in `~/.cache/live48.json` as a simple owner-to-latest-liveid map. On first run, it checks the latest `--initial` lives for each owner. A live whose playlist is not ready yet is left unseen and retried on the next poll. If the target `.m4a` already exists, `watch` treats that live as downloaded and advances the cached liveid.
 
 Outputs are written under `~/Downloads`.
 

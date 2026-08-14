@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -27,6 +28,27 @@ type liveInfo struct {
 	startTime time.Time
 }
 
+var errLiveNotReady = errors.New("live playlist is not ready")
+
+type liveNotReadyError struct {
+	playlistURL string
+}
+
+func (e liveNotReadyError) Error() string {
+	return fmt.Sprintf("%v: %s", errLiveNotReady, e.playlistURL)
+}
+
+func (e liveNotReadyError) Unwrap() error {
+	return errLiveNotReady
+}
+
+type downloadOptions struct {
+	Concurrency int
+	TestMode    bool
+	Burn        bool
+	Video       bool
+}
+
 var (
 	getConcurrency int
 	getTestMode    bool
@@ -39,94 +61,12 @@ var getCmd = &cobra.Command{
 	Short: "Download live audio and danmaku",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
-		if _, err := exec.LookPath("ffmpeg"); err != nil {
-			return fmt.Errorf("ffmpeg command not found")
-		}
-
-		ctx := cmd.Context()
-		liveID := args[0]
-		info, err := fetchLiveInfo(ctx, liveID)
-		if err != nil {
-			return err
-		}
-
-		sliceURLs := info.sliceURLs
-		if getTestMode && len(sliceURLs) > 10 {
-			sliceURLs = sliceURLs[:10]
-		}
-		if len(sliceURLs) == 0 {
-			return fmt.Errorf("no ts segments found for liveid %s", liveID)
-		}
-		if getBurn && !getVideo {
-			return fmt.Errorf("--burn requires --video because burning danmaku needs an mp4 input")
-		}
-
-		outputBase := outputBaseName(info.userName, info.startTime, liveID, getTestMode)
-		outputDir, err := outputDir(outputBase)
-		if err != nil {
-			return err
-		}
-		if err := os.MkdirAll(outputDir, 0755); err != nil {
-			return fmt.Errorf("create output directory: %w", err)
-		}
-
-		fmt.Fprintf(cmd.OutOrStdout(), "Downloading %d segments to %s\n", len(sliceURLs), outputDir)
-		tsFiles, err := downloadSegments(ctx, sliceURLs, outputDir, getConcurrency, cmd.OutOrStdout())
-		if err != nil {
-			return err
-		}
-
-		mp4Path := filepath.Join(outputDir, outputBase+".mp4")
-		audioPath := filepath.Join(outputDir, outputBase+".m4a")
-		if getVideo {
-			fmt.Fprintf(cmd.OutOrStdout(), "Merging TS segments into %s\n", mp4Path)
-			if err := mergeTSToMP4(ctx, tsFiles, mp4Path); err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Cleaning up TS segments\n")
-			if err := cleanupFiles(tsFiles); err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Extracting audio to %s\n", audioPath)
-			if err := extractAudio(ctx, mp4Path, audioPath); err != nil {
-				return err
-			}
-		} else {
-			fmt.Fprintf(cmd.OutOrStdout(), "Merging TS audio into %s\n", audioPath)
-			if err := mergeTSToM4A(ctx, tsFiles, audioPath); err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Cleaning up TS segments\n")
-			if err := cleanupFiles(tsFiles); err != nil {
-				return err
-			}
-		}
-
-		lrcPath := filepath.Join(outputDir, outputBase+".lrc")
-		hasDanmaku := info.msgURL != ""
-		if hasDanmaku {
-			fmt.Fprintf(cmd.OutOrStdout(), "Downloading danmaku to %s\n", lrcPath)
-			if err := downloadFile(ctx, info.msgURL, lrcPath); err != nil {
-				return err
-			}
-		}
-
-		if getVideo {
-			fmt.Fprintf(cmd.OutOrStdout(), "MP4: %s\n", mp4Path)
-		}
-		fmt.Fprintf(cmd.OutOrStdout(), "Audio: %s\n", audioPath)
-		if hasDanmaku {
-			fmt.Fprintf(cmd.OutOrStdout(), "LRC: %s\n", lrcPath)
-		}
-
-		if getBurn {
-			if !hasDanmaku {
-				fmt.Fprintf(cmd.OutOrStdout(), "This live has no danmaku file, skipping burn\n")
-				return nil
-			}
-			return runBurn(ctx, outputDir, outputBase, cmd.OutOrStdout())
-		}
-		return nil
+		return runGet(cmd.Context(), cmd.OutOrStdout(), args[0], downloadOptions{
+			Concurrency: getConcurrency,
+			TestMode:    getTestMode,
+			Burn:        getBurn,
+			Video:       getVideo,
+		})
 	},
 }
 
@@ -136,6 +76,104 @@ func init() {
 	getCmd.Flags().BoolVar(&getTestMode, "test", false, "test mode: download only the first 10 ts segments and add -test to output names")
 	getCmd.Flags().BoolVar(&getBurn, "burn", false, "run burn after the download finishes")
 	getCmd.Flags().BoolVar(&getVideo, "video", false, "keep current video workflow: merge ts segments into mp4 and extract audio from it")
+}
+
+func runGet(ctx context.Context, out io.Writer, liveID string, opts downloadOptions) error {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		return fmt.Errorf("ffmpeg command not found")
+	}
+
+	info, err := fetchLiveInfo(ctx, liveID)
+	if err != nil {
+		return err
+	}
+
+	sliceURLs := info.sliceURLs
+	if opts.TestMode && len(sliceURLs) > 10 {
+		sliceURLs = sliceURLs[:10]
+	}
+	if len(sliceURLs) == 0 {
+		return fmt.Errorf("no ts segments found for liveid %s", liveID)
+	}
+	if opts.Burn && !opts.Video {
+		return fmt.Errorf("--burn requires --video because burning danmaku needs an mp4 input")
+	}
+
+	outputBase := outputBaseName(info.userName, info.startTime, liveID, opts.TestMode)
+	outputDir, err := outputDir(outputBase)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(outputDir, 0755); err != nil {
+		return fmt.Errorf("create output directory: %w", err)
+	}
+
+	fmt.Fprintf(out, "Downloading %d segments to %s\n", len(sliceURLs), outputDir)
+	tsFiles, err := downloadSegments(ctx, sliceURLs, outputDir, opts.Concurrency, out)
+	if err != nil {
+		return err
+	}
+
+	mp4Path := filepath.Join(outputDir, outputBase+".mp4")
+	audioPath := filepath.Join(outputDir, outputBase+".m4a")
+	if opts.Video {
+		fmt.Fprintf(out, "Merging TS segments into %s\n", mp4Path)
+		if err := mergeTSToMP4(ctx, tsFiles, mp4Path); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Cleaning up TS segments\n")
+		if err := cleanupFiles(tsFiles); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Extracting audio to %s\n", audioPath)
+		if err := extractAudio(ctx, mp4Path, audioPath); err != nil {
+			return err
+		}
+	} else {
+		fmt.Fprintf(out, "Merging TS audio into %s\n", audioPath)
+		if err := mergeTSToM4A(ctx, tsFiles, audioPath); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Cleaning up TS segments\n")
+		if err := cleanupFiles(tsFiles); err != nil {
+			return err
+		}
+	}
+
+	lrcPath := filepath.Join(outputDir, outputBase+".lrc")
+	hasDanmaku := info.msgURL != ""
+	if hasDanmaku {
+		fmt.Fprintf(out, "Downloading danmaku to %s\n", lrcPath)
+		if err := downloadFile(ctx, info.msgURL, lrcPath); err != nil {
+			return err
+		}
+	}
+
+	if opts.Video {
+		fmt.Fprintf(out, "MP4: %s\n", mp4Path)
+	}
+	fmt.Fprintf(out, "Audio: %s\n", audioPath)
+	if hasDanmaku {
+		fmt.Fprintf(out, "LRC: %s\n", lrcPath)
+	}
+
+	if opts.Burn {
+		if !hasDanmaku {
+			fmt.Fprintf(out, "This live has no danmaku file, skipping burn\n")
+			return nil
+		}
+		return runBurn(ctx, outputDir, outputBase, out)
+	}
+	return nil
+}
+
+func liveAudioPath(info liveInfo, liveID string, testMode bool) (string, error) {
+	outputBase := outputBaseName(info.userName, info.startTime, liveID, testMode)
+	outputDir, err := outputDir(outputBase)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(outputDir, outputBase+".m4a"), nil
 }
 
 func fetchLiveInfo(ctx context.Context, liveID string) (liveInfo, error) {
@@ -153,7 +191,7 @@ func fetchLiveInfo(ctx context.Context, liveID string) (liveInfo, error) {
 
 	playlistURL := liveResp.PlayStreamPath
 	if !strings.HasSuffix(playlistURL, "m3u8") {
-		return liveInfo{}, fmt.Errorf("live info response does not contain an m3u8 playlist: %s", playlistURL)
+		return liveInfo{}, liveNotReadyError{playlistURL: playlistURL}
 	}
 
 	sliceURLs, err := fetchPlaylistSegments(ctx, playlistURL)
