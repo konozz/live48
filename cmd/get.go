@@ -31,11 +31,12 @@ var (
 	getConcurrency int
 	getTestMode    bool
 	getBurn        bool
+	getVideo       bool
 )
 
 var getCmd = &cobra.Command{
 	Use:   "get <liveid>",
-	Short: "Download a live video and extract audio",
+	Short: "Download live audio and danmaku",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		if _, err := exec.LookPath("ffmpeg"); err != nil {
@@ -56,6 +57,9 @@ var getCmd = &cobra.Command{
 		if len(sliceURLs) == 0 {
 			return fmt.Errorf("no ts segments found for liveid %s", liveID)
 		}
+		if getBurn && !getVideo {
+			return fmt.Errorf("--burn requires --video because burning danmaku needs an mp4 input")
+		}
 
 		outputBase := outputBaseName(info.userName, info.startTime, liveID, getTestMode)
 		outputDir, err := outputDir(outputBase)
@@ -74,17 +78,28 @@ var getCmd = &cobra.Command{
 
 		mp4Path := filepath.Join(outputDir, outputBase+".mp4")
 		audioPath := filepath.Join(outputDir, outputBase+".m4a")
-		fmt.Fprintf(cmd.OutOrStdout(), "Merging TS segments into %s\n", mp4Path)
-		if err := mergeTSToMP4(ctx, tsFiles, mp4Path); err != nil {
-			return err
-		}
-		fmt.Fprintf(cmd.OutOrStdout(), "Cleaning up TS segments\n")
-		if err := cleanupFiles(tsFiles); err != nil {
-			return err
-		}
-		fmt.Fprintf(cmd.OutOrStdout(), "Extracting audio to %s\n", audioPath)
-		if err := extractAudio(ctx, mp4Path, audioPath); err != nil {
-			return err
+		if getVideo {
+			fmt.Fprintf(cmd.OutOrStdout(), "Merging TS segments into %s\n", mp4Path)
+			if err := mergeTSToMP4(ctx, tsFiles, mp4Path); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Cleaning up TS segments\n")
+			if err := cleanupFiles(tsFiles); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Extracting audio to %s\n", audioPath)
+			if err := extractAudio(ctx, mp4Path, audioPath); err != nil {
+				return err
+			}
+		} else {
+			fmt.Fprintf(cmd.OutOrStdout(), "Merging TS audio into %s\n", audioPath)
+			if err := mergeTSToM4A(ctx, tsFiles, audioPath); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Cleaning up TS segments\n")
+			if err := cleanupFiles(tsFiles); err != nil {
+				return err
+			}
 		}
 
 		lrcPath := filepath.Join(outputDir, outputBase+".lrc")
@@ -96,7 +111,10 @@ var getCmd = &cobra.Command{
 			}
 		}
 
-		fmt.Fprintf(cmd.OutOrStdout(), "MP4: %s\nAudio: %s\n", mp4Path, audioPath)
+		if getVideo {
+			fmt.Fprintf(cmd.OutOrStdout(), "MP4: %s\n", mp4Path)
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Audio: %s\n", audioPath)
 		if hasDanmaku {
 			fmt.Fprintf(cmd.OutOrStdout(), "LRC: %s\n", lrcPath)
 		}
@@ -117,6 +135,7 @@ func init() {
 	getCmd.Flags().IntVarP(&getConcurrency, "concurrency", "c", 100, "number of ts segments to download concurrently")
 	getCmd.Flags().BoolVar(&getTestMode, "test", false, "test mode: download only the first 10 ts segments and add -test to output names")
 	getCmd.Flags().BoolVar(&getBurn, "burn", false, "run burn after the download finishes")
+	getCmd.Flags().BoolVar(&getVideo, "video", false, "keep current video workflow: merge ts segments into mp4 and extract audio from it")
 }
 
 func fetchLiveInfo(ctx context.Context, liveID string) (liveInfo, error) {
@@ -351,34 +370,45 @@ func writeResponseBody(resp *http.Response, rawURL string, filePath string) erro
 }
 
 func mergeTSToMP4(ctx context.Context, tsFiles []string, mp4Path string) error {
-	listFile, err := os.CreateTemp(filepath.Dir(mp4Path), "ffmpeg-list-*.txt")
+	listPath, cleanup, err := writeFFmpegConcatList(tsFiles, filepath.Dir(mp4Path))
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = listFile.Close()
-		_ = os.Remove(listFile.Name())
-	}()
-
-	for _, file := range tsFiles {
-		if _, err := fmt.Fprintf(listFile, "file '%s'\n", escapeFFmpegConcatPath(file)); err != nil {
-			return err
-		}
-	}
-	if err := listFile.Close(); err != nil {
-		return err
-	}
+	defer cleanup()
 
 	cmd := exec.CommandContext(ctx, "ffmpeg",
 		"-f", "concat",
 		"-safe", "0",
-		"-i", listFile.Name(),
+		"-i", listPath,
 		"-c", "copy",
 		mp4Path,
 		"-y",
 	)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("merge ts to mp4: %w, output: %s", err, string(output))
+	}
+	return nil
+}
+
+func mergeTSToM4A(ctx context.Context, tsFiles []string, audioPath string) error {
+	listPath, cleanup, err := writeFFmpegConcatList(tsFiles, filepath.Dir(audioPath))
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	cmd := exec.CommandContext(ctx, "ffmpeg",
+		"-f", "concat",
+		"-safe", "0",
+		"-i", listPath,
+		"-vn",
+		"-map", "a",
+		"-c:a", "copy",
+		audioPath,
+		"-y",
+	)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("merge ts audio to m4a: %w, output: %s", err, string(output))
 	}
 	return nil
 }
@@ -396,6 +426,29 @@ func extractAudio(ctx context.Context, mp4Path string, audioPath string) error {
 		return fmt.Errorf("extract audio: %w, output: %s", err, string(output))
 	}
 	return nil
+}
+
+func writeFFmpegConcatList(tsFiles []string, dir string) (string, func(), error) {
+	listFile, err := os.CreateTemp(dir, "ffmpeg-list-*.txt")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() {
+		_ = listFile.Close()
+		_ = os.Remove(listFile.Name())
+	}
+
+	for _, file := range tsFiles {
+		if _, err := fmt.Fprintf(listFile, "file '%s'\n", escapeFFmpegConcatPath(file)); err != nil {
+			cleanup()
+			return "", nil, err
+		}
+	}
+	if err := listFile.Close(); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return listFile.Name(), cleanup, nil
 }
 
 func escapeFFmpegConcatPath(path string) string {

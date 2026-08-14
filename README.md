@@ -1,10 +1,10 @@
 # live48
 
-`live48` downloads a live video, extracts audio, and can burn danmaku into the video.
+`live48` downloads live audio and danmaku, and can optionally keep the video for danmaku burning.
 
 The work is split into two commands:
 
-- `get` downloads the video, extracts the audio track, and downloads the raw danmaku `.lrc`
+- `get` downloads the audio track and raw danmaku `.lrc`
 - `burn` turns that `.lrc` into an `.ass` subtitle file and burns it into the video
 
 ## Requirements
@@ -30,10 +30,18 @@ source ~/.zshrc
 
 ## Usage
 
-Download a live by live ID:
+Download a live audio track by live ID:
 
 ```sh
 go run . get <liveid>
+```
+
+By default, `get` remuxes the downloaded TS segments directly into `.m4a` without transcoding and removes the TS files afterwards.
+
+Keep the video as well:
+
+```sh
+go run . get <liveid> --video
 ```
 
 Burn the danmaku into a video that `get` already downloaded:
@@ -42,10 +50,10 @@ Burn the danmaku into a video that `get` already downloaded:
 go run . burn <liveid>
 ```
 
-`burn` fails if the video has not been downloaded yet. To do both in one go:
+`burn` fails if the video has not been downloaded yet. To download video and burn in one go:
 
 ```sh
-go run . get <liveid> --burn
+go run . get <liveid> --video --burn
 ```
 
 Run in test mode, which downloads only the first 10 TS segments:
@@ -58,7 +66,7 @@ Pass `--test` to `burn` as well to work on a `-test` download.
 
 Outputs are written under `~/Downloads`.
 
-`get` writes `.mp4`, `.m4a` and `.lrc`; `burn` adds `.danmaku.ass` and `.danmaku.mp4`.
+`get` writes `.m4a` and `.lrc` by default. With `--video`, it also writes `.mp4`; `burn` adds `.danmaku.ass` and `.danmaku.mp4`.
 
 Burning requires an `ffmpeg` built with libass. The regular Homebrew `ffmpeg`
 formula does not include it — install `ffmpeg-full` and put it first in `PATH`.
