@@ -4,6 +4,7 @@
 
 The work is split into two commands:
 
+- `list` lists recent live records for an owner
 - `get` downloads the audio track and raw danmaku `.lrc`
 - `burn` turns that `.lrc` into an `.ass` subtitle file and burns it into the video
 
@@ -29,6 +30,14 @@ source ~/.zshrc
 ```
 
 ## Usage
+
+List recent live records for an owner:
+
+```sh
+go run . list --limit 10 <ownerid>
+```
+
+`--limit` defaults to 10. `list` calls the Pocket48 history API once and truncates the returned rows locally if needed.
 
 Download a live audio track by live ID:
 
