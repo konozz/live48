@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,6 +38,12 @@ var watchCmd = &cobra.Command{
 	Short: "Watch owners for new lives and download them",
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
+		if err := validateNotionAudioOptions(); err != nil {
+			return err
+		}
+		if (notionAudio || notionUploadOnly) && !watchNotion {
+			return fmt.Errorf("--notion-audio requires --notion")
+		}
 		if watchInterval <= 0 {
 			return fmt.Errorf("--interval must be positive")
 		}
@@ -56,6 +63,7 @@ var watchCmd = &cobra.Command{
 			Initial:  watchInitial,
 			TestMode: watchTestMode,
 			Video:    watchVideo,
+			Notion:   watchNotion,
 		})
 	},
 }
@@ -65,6 +73,7 @@ type watchOptions struct {
 	Initial  int
 	TestMode bool
 	Video    bool
+	Notion   bool
 }
 
 func init() {
@@ -96,7 +105,43 @@ func parseWatchOwners(raw string) ([]string, error) {
 	return owners, nil
 }
 
+type lockedWriter struct {
+	mu  sync.Mutex
+	out io.Writer
+}
+
+func (w *lockedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.out.Write(p)
+}
+
 func runWatch(ctx context.Context, out io.Writer, owners []string, opts watchOptions) error {
+	if opts.Notion {
+		if opts.TestMode {
+			return fmt.Errorf("--notion cannot be combined with --test; use mock tests for Notion")
+		}
+		client, err := newNotionClient()
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		out = &lockedWriter{out: out}
+		results := make(chan error, 2)
+		captureOpts := opts
+		captureOpts.Notion = false
+		go func() { results <- runWatch(ctx, out, owners, captureOpts) }()
+		go func() { results <- runNotionWatch(ctx, out, owners, opts, client) }()
+		err = <-results
+		cancel()
+		other := <-results
+		if err != nil {
+			return err
+		}
+		return other
+	}
+
 	cachePath, err := watchCachePath()
 	if err != nil {
 		return err

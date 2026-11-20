@@ -172,7 +172,7 @@ func printHistoryLives(out io.Writer, lives []historyLive) error {
 	writer.SetOutputMirror(out)
 	writer.SetStyle(table.StyleLight)
 	writer.Style().Format.Header = text.FormatDefault
-	writer.AppendHeader(table.Row{"序号", "标题", "人名", "时间", "liveid"})
+	writer.AppendHeader(table.Row{"No.", "Title", "Name", "Time", "Live ID"})
 	for i, live := range lives {
 		writer.AppendRow(table.Row{
 			i + 1,

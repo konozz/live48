@@ -1,0 +1,28 @@
+services:
+  live48:
+    image: ${LIVE48_IMAGE:-zuoyoufengyuan/live48:latest}
+    init: true
+    restart: unless-stopped
+    user: "${LIVE48_UID:-1000}:${LIVE48_GID:-1000}"
+    environment:
+      POCKET_TOKEN: ${POCKET_TOKEN:?Set POCKET_TOKEN in .env}
+      POCKET_PA: ${POCKET_PA:?Set POCKET_PA in .env}
+      NOTION_TOKEN: ${NOTION_TOKEN:-}
+      NOTION_LIVE48_TOKEN: ${NOTION_LIVE48_TOKEN:-}
+      NOTION_LANGUAGE: ${NOTION_LANGUAGE:-zh-CN}
+      NOTION_DATA_SOURCE_ID: ${NOTION_DATA_SOURCE_ID:-}
+      TZ: Asia/Tokyo
+    command:
+      - watch
+      - --notion=${LIVE48_NOTION:-false}
+      - --notion-audio=${LIVE48_NOTION_AUDIO:-false}
+      - --notion-upload-only=${LIVE48_NOTION_UPLOAD_ONLY:-false}
+      - --notion-ai-hours=${LIVE48_NOTION_AI_HOURS:-0}
+      - --interval
+      - ${LIVE48_INTERVAL:-30s}
+      - --initial
+      - ${LIVE48_INITIAL:-3}
+      - ${LIVE48_OWNERS:?Set comma-separated owner IDs in .env}
+    volumes:
+      - ${HOME}/Downloads:/data/Downloads
+      - ./cache:/data/.cache

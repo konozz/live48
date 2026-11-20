@@ -26,6 +26,9 @@ go.work.sum
 
 # env file
 .env
+dist/
+downloads/
+cache/
 
 # Editor/IDE
 .idea/

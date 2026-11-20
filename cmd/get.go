@@ -116,6 +116,8 @@ func runGet(ctx context.Context, out io.Writer, liveID string, opts downloadOpti
 
 	mp4Path := filepath.Join(outputDir, outputBase+".mp4")
 	audioPath := filepath.Join(outputDir, outputBase+".m4a")
+	audioWorkPath := audioPath + ".partial.m4a"
+	_ = os.Remove(audioPath + ".complete")
 	if opts.Video {
 		fmt.Fprintf(out, "Merging TS segments into %s\n", mp4Path)
 		if err := mergeTSToMP4(ctx, tsFiles, mp4Path); err != nil {
@@ -126,12 +128,12 @@ func runGet(ctx context.Context, out io.Writer, liveID string, opts downloadOpti
 			return err
 		}
 		fmt.Fprintf(out, "Extracting audio to %s\n", audioPath)
-		if err := extractAudio(ctx, mp4Path, audioPath); err != nil {
+		if err := extractAudio(ctx, mp4Path, audioWorkPath); err != nil {
 			return err
 		}
 	} else {
 		fmt.Fprintf(out, "Merging TS audio into %s\n", audioPath)
-		if err := mergeTSToM4A(ctx, tsFiles, audioPath); err != nil {
+		if err := mergeTSToM4A(ctx, tsFiles, audioWorkPath); err != nil {
 			return err
 		}
 		fmt.Fprintf(out, "Cleaning up TS segments\n")
@@ -140,6 +142,14 @@ func runGet(ctx context.Context, out io.Writer, liveID string, opts downloadOpti
 		}
 	}
 
+	if err := os.Rename(audioWorkPath, audioPath); err != nil {
+		return err
+	}
+	if !opts.TestMode {
+		if err := os.WriteFile(audioPath+".complete", []byte(liveID+"\n"), 0600); err != nil {
+			return err
+		}
+	}
 	lrcPath := filepath.Join(outputDir, outputBase+".lrc")
 	hasDanmaku := info.msgURL != ""
 	if hasDanmaku {
@@ -240,6 +250,10 @@ func fetchPlaylistSegments(ctx context.Context, playlistURL string) ([]string, e
 	mediaPlaylist, ok := playlist.(*m3u8.MediaPlaylist)
 	if !ok {
 		return nil, fmt.Errorf("unexpected playlist type %T", playlist)
+	}
+
+	if !mediaPlaylist.Closed {
+		return nil, liveNotReadyError{playlistURL: playlistURL}
 	}
 
 	baseURL, err := url.Parse(playlistURL)
