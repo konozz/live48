@@ -17,7 +17,7 @@ import (
 
 	"github.com/grafov/m3u8"
 	"github.com/spf13/cobra"
-	pocket "github.com/zyfy29/pocketgo"
+	pocket "github.com/konozz/pocketgo"
 	"golang.org/x/sync/errgroup"
 )
 

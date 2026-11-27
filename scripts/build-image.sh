@@ -11,7 +11,7 @@ esac
 
 mkdir -p "dist/linux-$arch"
 # All dependencies must already be in the local module cache. This avoids
-# contacting GitHub, including for github.com/zyfy29/pocketgo.
+# contacting GitHub, including for github.com/konozz/pocketgo.
 CGO_ENABLED=0 GOOS=linux GOARCH="$arch" GOPROXY=off GOSUMDB=off \
     go build -mod=readonly -trimpath -ldflags='-s -w' -o "dist/linux-$arch/live48" .
 
