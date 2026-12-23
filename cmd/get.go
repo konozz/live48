@@ -1,7 +1,9 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,16 +15,19 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/grafov/m3u8"
-	"github.com/spf13/cobra"
 	pocket "github.com/konozz/pocketgo"
+	"github.com/spf13/cobra"
 	"golang.org/x/sync/errgroup"
 )
 
 type liveInfo struct {
-	sliceURLs []string
+	playlistData
+	title     string
+	ownerID   string
 	msgURL    string
 	userName  string
 	startTime time.Time
@@ -43,10 +48,11 @@ func (e liveNotReadyError) Unwrap() error {
 }
 
 type downloadOptions struct {
-	Concurrency int
-	TestMode    bool
-	Burn        bool
-	Video       bool
+	Concurrency       int
+	TestMode          bool
+	Burn              bool
+	Video             bool
+	SkipExistingAudio bool
 }
 
 var (
@@ -78,7 +84,64 @@ func init() {
 	getCmd.Flags().BoolVar(&getVideo, "video", false, "keep current video workflow: merge ts segments into mp4 and extract audio from it")
 }
 
+// A legacy recording may predate completion markers. Leave it in place even
+// when Notion cannot automatically upload it. Only unfinished TS jobs resume.
+func reuseDownload(ctx context.Context, out io.Writer, dir string, opts downloadOptions) (bool, error) {
+	audio := archiveFile(dir, ".m4a")
+	file, err := os.Lstat(audio)
+	if os.IsNotExist(err) {
+		for _, ext := range []string{".mp4", ".m4a.complete"} {
+			path := archiveFile(dir, ext)
+			if _, err := os.Lstat(path); err == nil {
+				return false, fmt.Errorf("missing audio, inspect existing %s before downloading", path)
+			} else if !os.IsNotExist(err) {
+				return false, err
+			}
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !file.Mode().IsRegular() || file.Size() == 0 {
+		return false, fmt.Errorf("inspect invalid audio before downloading: %s", audio)
+	}
+	fmt.Fprintf(out, "Audio already exists: %s\n", audio)
+	if opts.Video && !opts.SkipExistingAudio {
+		video := archiveFile(dir, ".mp4")
+		if f, err := os.Lstat(video); err != nil || !f.Mode().IsRegular() || f.Size() == 0 {
+			return false, fmt.Errorf("video unavailable, refusing to overwrite existing audio: %s", video)
+		}
+		fmt.Fprintf(out, "MP4: %s\n", video)
+	}
+	if opts.Burn {
+		return true, runBurn(ctx, dir, filepath.Base(dir), out)
+	}
+	return true, nil
+}
+
 func runGet(ctx context.Context, out io.Writer, liveID string, opts downloadOptions) error {
+	if opts.Burn && !opts.Video {
+		return fmt.Errorf("--burn requires --video because burning danmaku needs an mp4 input")
+	}
+
+	parent, err := downloadParent()
+	if err != nil {
+		return err
+	}
+	existing, err := lookupDownload(parent, liveID, opts.TestMode)
+	if err != nil {
+		return err
+	}
+	if existing != "" {
+		if done, err := reuseDownload(ctx, out, existing, opts); done || err != nil {
+			return err
+		}
+		if !monthName.MatchString(filepath.Base(filepath.Dir(existing))) || filepath.Dir(existing) == parent {
+			return fmt.Errorf("incomplete legacy archive, inspect before downloading: %s", existing)
+		}
+	}
+
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		return fmt.Errorf("ffmpeg command not found")
 	}
@@ -95,18 +158,29 @@ func runGet(ctx context.Context, out io.Writer, liveID string, opts downloadOpti
 	if len(sliceURLs) == 0 {
 		return fmt.Errorf("no ts segments found for liveid %s", liveID)
 	}
-	if opts.Burn && !opts.Video {
-		return fmt.Errorf("--burn requires --video because burning danmaku needs an mp4 input")
-	}
-
-	outputBase := outputBaseName(info.userName, info.startTime, liveID, opts.TestMode)
-	outputDir, err := outputDir(outputBase)
+	outputDir, err := newDownloadDir(parent, info, liveID, opts.TestMode)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(outputDir, 0755); err != nil {
+	if existing != "" && existing != outputDir {
+		return fmt.Errorf("incomplete archive for live %s, inspect before downloading: %s", liveID, existing)
+	}
+	if err := createDownloadDir(outputDir); err != nil {
 		return fmt.Errorf("create output directory: %w", err)
 	}
+	// Concurrent get/watch calls must not share segment and partial files.
+	dir, err := os.Open(outputDir)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("lock download directory: %w", err)
+	}
+	if done, err := reuseDownload(ctx, out, outputDir, opts); done || err != nil {
+		return err
+	}
+	outputBase := filepath.Base(outputDir)
 
 	fmt.Fprintf(out, "Downloading %d segments to %s\n", len(sliceURLs), outputDir)
 	tsFiles, err := downloadSegments(ctx, sliceURLs, outputDir, opts.Concurrency, out)
@@ -118,38 +192,6 @@ func runGet(ctx context.Context, out io.Writer, liveID string, opts downloadOpti
 	audioPath := filepath.Join(outputDir, outputBase+".m4a")
 	audioWorkPath := audioPath + ".partial.m4a"
 	_ = os.Remove(audioPath + ".complete")
-	if opts.Video {
-		fmt.Fprintf(out, "Merging TS segments into %s\n", mp4Path)
-		if err := mergeTSToMP4(ctx, tsFiles, mp4Path); err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "Cleaning up TS segments\n")
-		if err := cleanupFiles(tsFiles); err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "Extracting audio to %s\n", audioPath)
-		if err := extractAudio(ctx, mp4Path, audioWorkPath); err != nil {
-			return err
-		}
-	} else {
-		fmt.Fprintf(out, "Merging TS audio into %s\n", audioPath)
-		if err := mergeTSToM4A(ctx, tsFiles, audioWorkPath); err != nil {
-			return err
-		}
-		fmt.Fprintf(out, "Cleaning up TS segments\n")
-		if err := cleanupFiles(tsFiles); err != nil {
-			return err
-		}
-	}
-
-	if err := os.Rename(audioWorkPath, audioPath); err != nil {
-		return err
-	}
-	if !opts.TestMode {
-		if err := os.WriteFile(audioPath+".complete", []byte(liveID+"\n"), 0600); err != nil {
-			return err
-		}
-	}
 	lrcPath := filepath.Join(outputDir, outputBase+".lrc")
 	hasDanmaku := info.msgURL != ""
 	if hasDanmaku {
@@ -159,6 +201,30 @@ func runGet(ctx context.Context, out io.Writer, liveID string, opts downloadOpti
 		}
 	}
 
+	if err := saveVisuals(ctx, outputDir, liveID, info, tsFiles, lrcPath); err != nil {
+		return fmt.Errorf("save visuals: %w", err)
+	}
+	if opts.Video {
+		if err := mergeTSToMP4(ctx, tsFiles, mp4Path); err != nil {
+			return err
+		}
+		if err := extractAudio(ctx, mp4Path, audioWorkPath); err != nil {
+			return err
+		}
+	} else if err := mergeTSToM4A(ctx, tsFiles, audioWorkPath); err != nil {
+		return err
+	}
+	if err := cleanupFiles(tsFiles); err != nil {
+		return err
+	}
+	if err := os.Rename(audioWorkPath, audioPath); err != nil {
+		return err
+	}
+	if !opts.TestMode {
+		if err := os.WriteFile(audioPath+".complete", []byte(liveID+"\n"), 0600); err != nil {
+			return err
+		}
+	}
 	if opts.Video {
 		fmt.Fprintf(out, "MP4: %s\n", mp4Path)
 	}
@@ -175,15 +241,6 @@ func runGet(ctx context.Context, out io.Writer, liveID string, opts downloadOpti
 		return runBurn(ctx, outputDir, outputBase, out)
 	}
 	return nil
-}
-
-func liveAudioPath(info liveInfo, liveID string, testMode bool) (string, error) {
-	outputBase := outputBaseName(info.userName, info.startTime, liveID, testMode)
-	outputDir, err := outputDir(outputBase)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(outputDir, outputBase+".m4a"), nil
 }
 
 func fetchLiveInfo(ctx context.Context, liveID string) (liveInfo, error) {
@@ -204,7 +261,7 @@ func fetchLiveInfo(ctx context.Context, liveID string) (liveInfo, error) {
 		return liveInfo{}, liveNotReadyError{playlistURL: playlistURL}
 	}
 
-	sliceURLs, err := fetchPlaylistSegments(ctx, playlistURL)
+	data, err := fetchPlaylistSegments(ctx, playlistURL)
 	if err != nil {
 		return liveInfo{}, err
 	}
@@ -213,20 +270,36 @@ func fetchLiveInfo(ctx context.Context, liveID string) (liveInfo, error) {
 	if err != nil {
 		return liveInfo{}, fmt.Errorf("parse ctime %q: %w", liveResp.Ctime, err)
 	}
-	beijing, err := time.LoadLocation("Asia/Shanghai")
-	if err != nil {
-		return liveInfo{}, err
-	}
-
 	return liveInfo{
-		sliceURLs: sliceURLs,
+		playlistData: *data, title: liveResp.Title, ownerID: liveResp.User.UserId,
 		msgURL:    liveResp.MsgFilePath,
 		userName:  liveResp.User.UserName,
-		startTime: time.UnixMilli(unixMilli).In(beijing),
+		startTime: time.UnixMilli(unixMilli),
 	}, nil
 }
 
-func fetchPlaylistSegments(ctx context.Context, playlistURL string) ([]string, error) {
+type segmentTime struct {
+	Start    float64 `json:"start_seconds"`
+	Duration float64 `json:"duration_seconds"`
+}
+type playlistData struct {
+	raw       []byte
+	sliceURLs []string
+	segments  []segmentTime
+}
+
+func (info liveInfo) saveIndex(dir, id string, count int) error {
+	if err := os.WriteFile(filepath.Join(dir, "source.m3u8"), info.raw, 0600); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(map[string]any{"live_id": id, "owner_id": info.ownerID, "name": info.userName, "title": info.title, "start": info.startTime.UTC(), "segments": info.segments[:count]}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "index.json"), b, 0600)
+}
+
+func fetchPlaylistSegments(ctx context.Context, playlistURL string) (*playlistData, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, playlistURL, nil)
 	if err != nil {
 		return nil, err
@@ -240,7 +313,8 @@ func fetchPlaylistSegments(ctx context.Context, playlistURL string) ([]string, e
 		return nil, fmt.Errorf("get playlist failed: status %d", resp.StatusCode)
 	}
 
-	playlist, listType, err := m3u8.DecodeFrom(resp.Body, true)
+	var raw bytes.Buffer
+	playlist, listType, err := m3u8.DecodeFrom(io.TeeReader(resp.Body, &raw), true)
 	if err != nil {
 		return nil, fmt.Errorf("decode playlist: %w", err)
 	}
@@ -260,7 +334,8 @@ func fetchPlaylistSegments(ctx context.Context, playlistURL string) ([]string, e
 	if err != nil {
 		return nil, fmt.Errorf("parse playlist url: %w", err)
 	}
-	var urls []string
+	data := &playlistData{raw: raw.Bytes()}
+	var start float64
 	for _, segment := range mediaPlaylist.Segments {
 		if segment == nil {
 			continue
@@ -269,29 +344,14 @@ func fetchPlaylistSegments(ctx context.Context, playlistURL string) ([]string, e
 		if err != nil {
 			return nil, fmt.Errorf("parse segment url %q: %w", segment.URI, err)
 		}
-		urls = append(urls, baseURL.ResolveReference(segmentURL).String())
+		if segment.Duration <= 0 {
+			return nil, fmt.Errorf("invalid segment duration %v", segment.Duration)
+		}
+		data.sliceURLs = append(data.sliceURLs, baseURL.ResolveReference(segmentURL).String())
+		data.segments = append(data.segments, segmentTime{start, segment.Duration})
+		start += segment.Duration
 	}
-	return urls, nil
-}
-
-func outputBaseName(userName string, startTime time.Time, liveID string, testMode bool) string {
-	userName = sanitizePathName(userName)
-	if userName == "" {
-		userName = "unknown"
-	}
-	base := fmt.Sprintf("%s-%s-%s", userName, startTime.Format("060102-1504"), liveID)
-	if testMode {
-		base += "-test"
-	}
-	return base
-}
-
-func outputDir(baseName string) (string, error) {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("get home directory: %w", err)
-	}
-	return filepath.Join(homeDir, "Downloads", baseName), nil
+	return data, nil
 }
 
 func sanitizePathName(name string) string {

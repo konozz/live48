@@ -82,10 +82,7 @@ func TestNotionMeetingIntentAndReady(t *testing.T) {
 	r.UploadID = "upload"
 	r.AudioBlockID = "audio-block"
 	r.DurationSeconds = 100
-	oldAI, oldBudget := notionAudio, notionAIHours
-	notionAudio = true
-	notionAIHours = 1
-	defer func() { notionAudio = oldAI; notionAIHours = oldBudget }()
+	enableNotionAI(t)
 	saved := false
 	creates := 0
 	c := mockNotion(t, func(w http.ResponseWriter, req *http.Request) {
@@ -107,13 +104,13 @@ func TestNotionMeetingIntentAndReady(t *testing.T) {
 		}
 	})
 	save := func() error { saved = r.MeetingUncertain; return nil }
-	if err := processNotionAudio(context.Background(), c, r, testNotionState(), save); err != nil {
+	if err := processNotionAudio(context.Background(), c, r, save); err != nil {
 		t.Fatal(err)
 	}
 	if r.MeetingID != "note" || r.MeetingUncertain {
 		t.Fatal("note ID not saved")
 	}
-	if err := processNotionAudio(context.Background(), c, r, testNotionState(), save); err != nil {
+	if err := processNotionAudio(context.Background(), c, r, save); err != nil {
 		t.Fatal(err)
 	}
 	if creates != 1 || r.MeetingStatus != "notes_ready" {
@@ -128,10 +125,7 @@ func TestNotionMeetingUncertainNeverRetries(t *testing.T) {
 	r.UploadID = "upload"
 	r.AudioBlockID = "audio-block"
 	r.DurationSeconds = 100
-	oldAI, oldBudget := notionAudio, notionAIHours
-	notionAudio = true
-	notionAIHours = 1
-	defer func() { notionAudio = oldAI; notionAIHours = oldBudget }()
+	enableNotionAI(t)
 	creates := 0
 	c := mockNotion(t, func(w http.ResponseWriter, req *http.Request) {
 		if req.URL.Path == "/blocks/meeting_notes" {
@@ -153,6 +147,7 @@ func TestNotionMeetingUncertainNeverRetries(t *testing.T) {
 }
 func TestNotionCompletedAudioRequiresMarker(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv("LIVE48_OUTPUT_DIR", "")
 	dir := filepath.Join(os.Getenv("HOME"), "Downloads", "person-261107-1200-123")
 	os.MkdirAll(dir, 0700)
 	path := filepath.Join(dir, filepath.Base(dir)+".m4a")
@@ -172,10 +167,7 @@ func TestNotionExpiredUploadRecreatesUpload(t *testing.T) {
 	r.AudioPath = audioFixture(t, 10)
 	r.UploadID = "expired"
 	r.DurationSeconds = 100
-	oldAI, oldBudget := notionAudio, notionAIHours
-	notionAudio = true
-	notionAIHours = 1
-	defer func() { notionAudio = oldAI; notionAIHours = oldBudget }()
+	enableNotionAI(t)
 	uploads := 0
 	c := mockNotion(t, func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
@@ -196,7 +188,7 @@ func TestNotionExpiredUploadRecreatesUpload(t *testing.T) {
 			t.Error(req.URL.Path)
 		}
 	})
-	if err := processNotionAudio(context.Background(), c, r, testNotionState(), func() error { return nil }); err != nil {
+	if err := processNotionAudio(context.Background(), c, r, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if uploads != 1 || r.UploadID != "fresh" || r.MeetingID != "meeting" {
@@ -204,26 +196,65 @@ func TestNotionExpiredUploadRecreatesUpload(t *testing.T) {
 	}
 }
 
-func TestNotionAIBudgetRequiresOptInAndRollingLimit(t *testing.T) {
-	old := notionAIHours
-	defer func() { notionAIHours = old }()
-	s := testNotionState()
-	now := time.Now()
-	notionAIHours = 0
-	if reserveNotionAI(s, "one", 60, now) {
-		t.Fatal("AI enabled by default")
+func enableNotionAI(t *testing.T) {
+	old := notionAudio
+	notionAudio = true
+	t.Cleanup(func() { notionAudio = old })
+}
+
+func TestNotionAudioOptions(t *testing.T) {
+	t.Setenv("LIVE48_NOTION_AI_HOURS", "0")
+	enableNotionAI(t)
+	if validateNotionAudioOptions() == nil {
+		t.Fatal("legacy environment enabled AI")
 	}
-	notionAIHours = 1
-	if !reserveNotionAI(s, "one", 3500, now) {
-		t.Fatal("budget reservation failed")
+	t.Setenv("LIVE48_NOTION_AI_HOURS", "")
+	oldUpload, oldHours := notionUploadOnly, legacyAIHours
+	flag := rootCmd.PersistentFlags().Lookup("notion-ai-hours")
+	oldChanged := flag.Changed
+	defer func() { notionUploadOnly, legacyAIHours, flag.Changed = oldUpload, oldHours, oldChanged }()
+	if err := validateNotionAudioOptions(); err != nil {
+		t.Fatal(err)
 	}
-	if reserveNotionAI(s, "two", 200, now) {
-		t.Fatal("budget exceeded")
+	notionUploadOnly = true
+	if validateNotionAudioOptions() == nil {
+		t.Fatal("overlapping AI and upload-only accepted")
 	}
-	if !reserveNotionAI(s, "two", 200, now.Add(25*time.Hour)) {
-		t.Fatal("rolling window did not expire")
+	notionUploadOnly = false
+	flag.Changed = true
+	legacyAIHours = 0
+	if validateNotionAudioOptions() == nil {
+		t.Fatal("explicit zero enabled AI")
+	}
+	legacyAIHours = 99
+	if err := validateNotionAudioOptions(); err != nil {
+		t.Fatal(err)
 	}
 }
+
+func TestNotionLegacyPendingNoDurationGate(t *testing.T) {
+	enableNotionAI(t)
+	s := testNotionState()
+	r := s.Records["123"]
+	r.PageID, r.AudioPath, r.AudioBlockID = "page", "verified", "audio"
+	r.DurationSeconds = 50 * 3600
+	r.MeetingStatus = "waiting_for_local_budget"
+	previous := notionAIReservation{LiveID: "prev", At: time.Now(), Seconds: 20 * 3600}
+	s.AIReservations = []notionAIReservation{previous}
+	c := mockNotion(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/blocks/meeting_notes" {
+			t.Error(req.URL.Path)
+		}
+		fmt.Fprint(w, `{"id":"note"}`)
+	})
+	if err := syncNotionAudio(context.Background(), io.Discard, c, s, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if r.MeetingID != "note" || len(s.AIReservations) != 1 || s.AIReservations[0] != previous {
+		t.Fatal("blocked or rewrote legacy state")
+	}
+}
+
 func TestNotionUploadOnlyDoesNotStartAI(t *testing.T) {
 	old := notionAudio
 	notionAudio = false
@@ -244,13 +275,13 @@ func TestNotionUploadOnlyDoesNotStartAI(t *testing.T) {
 			t.Error("unexpected request: " + req.URL.Path)
 		}
 	})
-	if err := processNotionAudio(context.Background(), c, r, testNotionState(), func() error { return nil }); err != nil {
+	if err := processNotionAudio(context.Background(), c, r, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if r.AudioBlockID != "audio-block" || attachments != 1 || r.MeetingID != "" {
 		t.Fatal("wrong upload-only state")
 	}
-	if err := processNotionAudio(context.Background(), c, r, testNotionState(), func() error { return nil }); err != nil {
+	if err := processNotionAudio(context.Background(), c, r, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if attachments != 1 {
@@ -258,49 +289,33 @@ func TestNotionUploadOnlyDoesNotStartAI(t *testing.T) {
 	}
 }
 
-func TestNotionAIReservationReleasedOnlyForDefiniteRejection(t *testing.T) {
+func TestNotionDefiniteRejectionAndUncertainWrites(t *testing.T) {
 	for _, status := range []int{400, 401, 403, 404, 429, 408, 409, 500, 503} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			oldAI, oldHours := notionAudio, notionAIHours
-			notionAudio = true
-			notionAIHours = 1
-			defer func() { notionAudio = oldAI; notionAIHours = oldHours }()
+			enableNotionAI(t)
 			s := testNotionState()
 			r := s.Records["123"]
 			r.PageID = "page"
 			r.AudioPath = "not-read"
 			r.AudioBlockID = "audio-block"
 			r.DurationSeconds = 100
-			previous := notionAIReservation{LiveID: "previous", At: time.Now(), Seconds: 200}
-			s.AIReservations = []notionAIReservation{previous}
-			savedCount := -1
+			var savedUncertain bool
 			c := mockNotion(t, func(w http.ResponseWriter, req *http.Request) {
 				if req.URL.Path != "/blocks/meeting_notes" {
 					t.Error(req.URL.Path)
 				}
 				w.WriteHeader(status)
 			})
-			err := processNotionAudio(context.Background(), c, r, s, func() error { savedCount = len(s.AIReservations); return nil })
+			save := func() error { savedUncertain = r.MeetingUncertain; return nil }
+			err := runNotionSession(s, save, func() error { return processNotionAudio(context.Background(), c, r, save) })
 			if err == nil {
 				t.Fatal("missing HTTP error")
 			}
 			definite := status == 400 || status == 401 || status == 403 || status == 404 || status == 429
-			want := 2
-			if definite {
-				want = 1
+			if r.MeetingUncertain == definite || savedUncertain != r.MeetingUncertain {
+				t.Fatal("wrong persisted uncertainty state")
 			}
-			if len(s.AIReservations) != want {
-				t.Fatalf("reservations=%d want=%d", len(s.AIReservations), want)
-			}
-			if s.AIReservations[0] != previous {
-				t.Fatal("prior reservation changed")
-			}
-			if r.MeetingUncertain == definite {
-				t.Fatal("wrong uncertainty state")
-			}
-			if savedCount != want {
-				t.Fatal("reservation change not persisted")
-			}
+
 		})
 	}
 }

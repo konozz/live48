@@ -120,7 +120,7 @@ func TestNotionUncertainCreateReconcilesWithoutRetry(t *testing.T) {
 		t.Fatal("not reconciled")
 	}
 }
-func TestNotionRateLimitRetryAndQueryFailure(t *testing.T) {
+func TestNotionRateLimitStopsAfterQueryFailure(t *testing.T) {
 	creates := 0
 	failQuery := true
 	c := mockNotion(t, func(w http.ResponseWriter, r *http.Request) {
@@ -141,18 +141,12 @@ func TestNotionRateLimitRetryAndQueryFailure(t *testing.T) {
 	}
 	failQuery = false
 	s.Records["123"].NextAttempt = time.Time{}
-	_ = syncNotion(context.Background(), io.Discard, c, s, save)
-	if creates != 1 || s.Records["123"].Uncertain {
-		t.Fatal("429 should be retryable")
+	err := runNotionSession(s, save, func() error { return syncNotion(context.Background(), io.Discard, c, s, save) })
+	if !serviceLimited(err) || creates != 1 || s.Records["123"].Uncertain || s.ServiceStop == nil {
+		t.Fatal("429 should stop with a pending record")
 	}
-	_ = syncNotion(context.Background(), io.Discard, c, s, save)
-	if creates != 1 {
-		t.Fatal("backoff ignored")
-	}
-	s.Records["123"].NextAttempt = time.Time{}
-	_ = syncNotion(context.Background(), io.Discard, c, s, save)
-	if creates != 2 {
-		t.Fatal("not retried")
+	if err := runNotionSession(s, save, func() error { t.Fatal("retried while paused"); return nil }); err == nil {
+		t.Fatal("missing pause")
 	}
 }
 func TestNotionIntentPersistenceFailurePreventsCreate(t *testing.T) {

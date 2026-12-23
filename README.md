@@ -2,10 +2,11 @@
 
 `live48` downloads live audio and danmaku, and can optionally keep the video for danmaku burning.
 
-The work is split into two commands:
+Commands:
 
 - `list` lists recent live records for an owner
-- `get` downloads the audio track and raw danmaku `.lrc`
+- `get` saves audio, available danmaku, replay metadata and stills
+- `clip` retrieves a replay interval using a fresh playlist
 - `watch` monitors owners and downloads newly available lives
 - `burn` turns that `.lrc` into an `.ass` subtitle file and burns it into the video
 
@@ -82,9 +83,80 @@ go run . watch --interval 10s --initial 3 <ownerid1>,<ownerid2>
 
 `watch` stores progress in `~/.cache/live48.json` as a simple owner-to-latest-liveid map. On first run, it checks the latest `--initial` lives for each owner. A live whose playlist is not ready yet is left unseen and retried on the next poll. If the target `.m4a` already exists, `watch` treats that live as downloaded and advances the cached liveid.
 
-Outputs are written under `~/Downloads`.
+### Download location
+
+`get`, `watch`, `burn` and Notion audio discovery share one download parent.
+Use `--output-dir` to override `LIVE48_OUTPUT_DIR`. The default is `~/Downloads`.
+Use the same parent for later commands. The watch cache and Notion queue keep
+their existing locations.
+
+```sh
+live48 get 1341186051671920640 --video --output-dir "$HOME/Recordings"
+export LIVE48_OUTPUT_DIR="$HOME/Recordings"
+live48 burn 1341186051671920640  # requires an existing MP4 and LRC
+```
+
+New recordings use `PARENT/YYYY-MM/NAME-YYMMDD-HHMM-LIVEID`. Both the month
+and the timestamp come from the replay start (`ctime` in milliseconds) in
+`Asia/Shanghai`, regardless of the host time zone or download date. For example,
+with `LIVE48_OUTPUT_DIR=/Volumes/Nora/live48-data` the new path would be
+
+```text
+/Volumes/Nora/live48-data/2026-12/GNZ48-唐果-261219-2314-1341186051671920640
+```
+
+On macOS, a path under `/Volumes/<drive>/` requires that volume to be mounted.
+The CLI searches the selected parent, its `YYYY-MM` directories and its `old`
+directory for the exact Live ID. Test recordings stay separate. If a verified
+monthly MP4/M4A pair coexists with an original under `old`, the monthly copy
+is used without removing the archive. Other ambiguous matches stop processing.
+Existing same-name, nonempty M4A files are reused
+in place even without a marker. Notion still requires a matching completion
+marker for automatic discovery. If an existing recording lacks video,
+`get --video` stops to avoid overwriting the audio. Choose `--video` on the
+initial download when video is needed. Watch skips existing audio.
 
 `get` writes `.m4a` and `.lrc` by default. With `--video`, it also writes `.mp4`; `burn` adds `.danmaku.ass` and `.danmaku.mp4`.
+
+New `get` and `watch` downloads require ffmpeg and ffprobe. Before deleting TS files,
+they create a private `visuals/` directory containing:
+
+- `source.m3u8` (original playlist, may contain temporary signed URLs, keep private)
+- `index.json` (Live ID, owner, title, UTC start and ordered segment starts/durations in seconds)
+- `thumbnails/` (JPEG up to 320 px wide, roughly every 30 seconds)
+- `stills/` (up to 15 original-resolution JPEGs)
+
+Audio-only sources omit both image directories. Image names are approximate
+elapsed HH-MM-SS.mmm at the nearest sampled segment start. The index,
+file names and clip intervals all use cumulative EXTINF durations. Remuxed
+audio and wall-clock LRC times can drift from this timeline. Use the nearest
+thumbnail to locate a scene before clipping. Existing recordings are skipped. Test mode
+retains the original playlist but only indexes the sample.
+
+### Optional MediaPipe still selection
+
+Run `./scripts/setup-visuals.sh` once with uv, curl and shasum installed.
+It sets up Python 3.12, MediaPipe and two checksum-verified models in
+`~/.local/share/live48-visuals`. The Go binary embeds the scoring script.
+No extra flags or network model downloads are needed during capture.
+
+For each video the script runs once on local samples. Face and Pose Landmarker
+estimate smiles, eye closure, mouth opening, face framing, tilt and visible
+shoulders. The ranking also rewards varied expressions, sharpness, brightness,
+visual differences, time separation and nearby LRC reactions. In split screens
+it favors the left pane and may select a guest. Shoulder visibility is only a
+proxy for outfit coverage. Missing runtime, failed inference or no eligible
+faces fall back to the built-in Pigo detector. The stock Docker image uses Pigo.
+
+To retrieve a scene later, supply elapsed times and a new local MP4 filename:
+
+```sh
+live48 clip 1341186051671920640 1h28m30s 1h29m30s scene.mp4
+```
+
+This needs API credentials and a replay still available on the server. It downloads
+only overlapping whole segments and reports the actual interval. The destination
+filesystem must support hard links. No existing recording is required.
 
 Burning requires an `ffmpeg` built with libass. The regular Homebrew `ffmpeg`
 formula does not include it — install `ffmpeg-full` and put it first in `PATH`.
@@ -177,7 +249,7 @@ of records that disappear from that API during a long outage.
 ### Optional audio upload and AI Meeting Notes
 
 ```sh
-live48 watch --notion --notion-audio --notion-ai-hours 2 --initial 0 <ownerid1>,<ownerid2>
+live48 watch --notion --notion-audio --initial 0 <ownerid1>,<ownerid2>
 ```
 
 `--notion-audio` explicitly enables sending completed `.m4a` files to Notion and
@@ -206,7 +278,7 @@ must be verified after configuring the runtime integration.
 ```sh
 live48 notion status
 live48 notion sync
-live48 notion sync --audio --notion-ai-hours 2
+live48 notion sync --audio
 ```
 
 The queue is stored independently in `~/.cache/live48-notion.json` (override with
@@ -231,7 +303,7 @@ Notion does not enforce a unique Live ID or provide atomic query-and-create.
 servers and do not write to your real database or upload recordings.
 
 For Docker, set `NOTION_TOKEN`, `NOTION_DATA_SOURCE_ID`, and `LIVE48_NOTION=true`
-in the protected server environment. Set `LIVE48_NOTION_AUDIO=true` and an explicit `LIVE48_NOTION_AI_HOURS` budget only when
+in the protected server environment. Set `LIVE48_NOTION_AUDIO=true` only when
 ready to enable audio uploads and AI summaries. Alternatively, use
 `LIVE48_NOTION_UPLOAD_ONLY=true` to attach audio without AI. Both features default to false.
 The existing cache volume also persists the Notion queue. Rebuild the image on
@@ -245,7 +317,7 @@ uploading:
 
 ```sh
 live48 notion register-audio <liveid> /path/to/full-recording.m4a --confirm-complete
-live48 notion sync --audio --notion-ai-hours 2
+live48 notion sync --audio
 ```
 
 The live must already be in the queue. Registration refuses entries with an
@@ -258,51 +330,42 @@ created as soon as the history API reports the live. Sources that never publish
 an end marker remain pending rather than generating summaries from partial audio.
 
 
-### Stage audio separately and control AI usage
-
-The account's reported allowance is 10 hours per user per day. The public API
-does not document how that limit applies to API requests, its reset time, or a
-specific quota-exhaustion error. This CLI cannot see manual Notion use or usage
-from other machines. Its local budget is a safety control, not a guarantee of
-remaining account allowance.
-
-Choose one stage explicitly:
+### Audio modes and service limits
 
 ```sh
-# Metadata only. No files or AI processing.
-live48 watch --notion --initial 0 <ownerid>
+# Sync page metadata only.
+live48 notion sync
 
-# Attach completed audio, but do not start transcription or summaries.
+# Attach completed audio without transcription or summaries.
 live48 watch --notion --notion-upload-only --initial 0 <ownerid>
 live48 notion sync --upload-only
 
-# Start AI only with a user-selected rolling-24-hour local budget.
-# This example allows at most two hours; choose based on your remaining allowance.
-live48 notion sync --audio --notion-ai-hours 2
+# Process eligible recordings across the queue, reusing attached audio.
+live48 notion sync --audio
 ```
 
-There is no default AI budget: zero disables AI and an AI request without an
-explicit positive budget is rejected before work starts. Budgets must not exceed
-10 hours. `ffprobe` measures recording duration before starting AI. The queue
-reserves that duration durably before sending the non-idempotent request and
-retains reservations for 24 hours. Documented validation/authentication/access/not-found/rate-limit rejections
-release only that request's reservation. Uncertain outcomes retain their
-reservation, since consumption cannot be verified. Do not reset or
-split the queue to evade this accounting. Budget exhaustion leaves the entry in
-`waiting_for_local_budget`; later watch polls or `sync --audio` can resume it.
-Other Notion use must be allowed for by choosing a smaller budget.
+AI requires `--audio` for sync or `--notion-audio` for watch. Keep the full
+recording until `ffprobe` verifies its duration. The CLI applies no local duration
+budget. It preserves historical `ai_reservations` and can process old
+`waiting_for_local_budget` entries on the next requested AI sync. Remove legacy
+`--notion-ai-hours` and `LIVE48_NOTION_AI_HOURS` settings when migrating.
+An explicit zero still prevents AI. Positive values no longer limit usage.
+Use upload-only to stage files for later processing.
 
-Upload-only attaches an ordinary audio block to the database page, so it remains
-available after the one-hour unattached-upload expiry. It does not start any AI.
-Later AI processing uses that stored audio block, without uploading it again.
-Keep the local file until duration measurement has succeeded. This mode does not
-use `kickoff_summary:false`, which would still start transcription.
+Notion controls availability. HTTP 429, a quota or rate-limit error, or a
+`Retry-After` header pauses the entire Notion queue, including subsequent
+invocations. Local recording and discovery can continue. Check
+`live48 notion status` for the saved service error, including any retry instruction.
+The client redacts credentials and URLs. Stop submitting across all helpers and
+machines. Keep the queue and any attached audio intact.
 
-API rejections are reported as their HTTP status, not guessed to be quota errors.
-They leave the entry pending and do not prevent recording or database-page
-creation. To defer all AI after a rejection, restart with metadata-only or
-upload-only mode. Already started Notion jobs are not canceled by changing modes.
-
+Wait for any indicated delay and confirm that service access has recovered.
+Check existing pages, audio and meeting blocks by Live ID before continuing.
+Stop any watcher holding the queue lock, then run
+`live48 notion confirm-limit-cleared` to acknowledge recovery locally.
+This command refuses early clearance and sends no requests. It leaves uncertain
+writes protected. Resume only the intended entries. Use `sync --audio` only
+when the whole pending queue is in scope.
 
 ### Transcription language and token compatibility
 
@@ -312,8 +375,8 @@ The command-line flag takes precedence. Use `auto` only when automatic language
 detection is intended; it omits the API language field.
 
 ```sh
-live48 notion sync --audio --notion-ai-hours 2 --notion-language zh-CN
-live48 watch --notion --notion-audio --notion-ai-hours 2 --notion-language zh-CN <ownerid>
+live48 notion sync --audio --notion-language zh-CN
+live48 watch --notion --notion-audio --notion-language zh-CN <ownerid>
 ```
 
 The language setting applies only to newly created meeting notes. It does not

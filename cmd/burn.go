@@ -45,36 +45,18 @@ func init() {
 // findDownloadDir locates the directory `get` created for a liveid. The
 // directory name ends with the liveid, so no live info request is needed.
 func findDownloadDir(liveID string, testMode bool) (string, error) {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("get home directory: %w", err)
-	}
-	suffix := liveID
-	if testMode {
-		suffix += "-test"
-	}
-
-	matches, err := filepath.Glob(filepath.Join(homeDir, "Downloads", "*-"+suffix))
+	parent, err := downloadParent()
 	if err != nil {
 		return "", err
 	}
-	var dirs []string
-	for _, match := range matches {
-		info, err := os.Stat(match)
-		if err != nil || !info.IsDir() {
-			continue
-		}
-		dirs = append(dirs, match)
+	dir, err := lookupDownload(parent, liveID, testMode)
+	if err != nil {
+		return "", err
 	}
-
-	switch len(dirs) {
-	case 0:
+	if dir == "" {
 		return "", fmt.Errorf("no download found for liveid %s: run `live48 get %s` first", liveID, liveID)
-	case 1:
-		return dirs[0], nil
-	default:
-		return "", fmt.Errorf("multiple downloads found for liveid %s: %s", liveID, strings.Join(dirs, ", "))
 	}
+	return dir, nil
 }
 
 // runBurn turns the downloaded lrc into an ass subtitle file and burns it into

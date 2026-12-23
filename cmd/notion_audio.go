@@ -26,38 +26,38 @@ const notionPartSize int64 = 10 * 1024 * 1024
 // Only audio finalized by this version of get is eligible. In-progress files and
 // legacy files without completion markers are deliberately never uploaded.
 func completedNotionAudio(id string) (string, error) {
-	if _, err := strconv.ParseInt(id, 10, 64); err != nil {
-		return "", fmt.Errorf("invalid live ID")
-	}
-	home, err := os.UserHomeDir()
+	parent, err := downloadParent()
 	if err != nil {
 		return "", err
 	}
-	paths, err := filepath.Glob(filepath.Join(home, "Downloads", "*-"+id, "*-"+id+".m4a.complete"))
+	dir, err := lookupDownload(parent, id, false)
+	if err != nil || dir == "" {
+		return "", err
+	}
+	path := archiveFile(dir, ".m4a")
+	data, err := os.ReadFile(path + ".complete")
+	if os.IsNotExist(err) {
+		return "", nil
+	}
 	if err != nil {
 		return "", err
 	}
-	var found string
-	for _, marker := range paths {
-		data, err := os.ReadFile(marker)
-		if err != nil {
-			return "", err
-		}
-		if strings.TrimSpace(string(data)) != id {
-			continue
-		}
-		path := strings.TrimSuffix(marker, ".complete")
-		info, err := os.Stat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-			continue
-		}
-		if found != "" {
-			return "", fmt.Errorf("multiple completed audio files for live %s", id)
-		}
-		found = path
+	if strings.TrimSpace(string(data)) != id {
+		return "", nil
 	}
-	return found, nil
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", nil
+	}
+	return path, nil
 }
+
 func (c *notionClient) sendPart(ctx context.Context, id string, file *os.File, size int64, part int, multi bool) error {
 	var buf bytes.Buffer
 	form := multipart.NewWriter(&buf)
@@ -94,8 +94,8 @@ func (c *notionClient) sendPart(ctx context.Context, id string, file *os.File, s
 		return fmt.Errorf("Notion audio transfer failed")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return notionHTTPError{resp.StatusCode}
+	if err = c.responseError(resp); err != nil {
+		return err
 	}
 	_, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<20))
 	return err
@@ -179,7 +179,10 @@ func syncNotionAudio(ctx context.Context, out io.Writer, c *notionClient, s *not
 		if r.MeetingUncertain {
 			continue
 		} // Never repeat the non-idempotent AI trigger.
-		err := processNotionAudio(ctx, c, r, s, save)
+		err := processNotionAudio(ctx, c, r, save)
+		if serviceLimited(err) {
+			return fmt.Errorf("audio live %s: %w", id, err)
+		}
 		r.AudioNextAttempt = time.Now().Add(time.Minute)
 		if errSave := save(); errSave != nil {
 			return errSave
@@ -192,7 +195,7 @@ func syncNotionAudio(ctx context.Context, out io.Writer, c *notionClient, s *not
 	}
 	return nil
 }
-func processNotionAudio(ctx context.Context, c *notionClient, r *notionRecord, s *notionState, save func() error) error {
+func processNotionAudio(ctx context.Context, c *notionClient, r *notionRecord, save func() error) error {
 	if r.MeetingID != "" {
 		var block struct {
 			MeetingNotes struct {
@@ -229,7 +232,7 @@ func processNotionAudio(ctx context.Context, c *notionClient, r *notionRecord, s
 			err := c.request(ctx, "GET", "/file_uploads/"+r.UploadID, nil, &upload)
 			if err != nil {
 				var he notionHTTPError
-				if !errors.As(err, &he) || he.status != 404 {
+				if serviceLimited(err) || !errors.As(err, &he) || he.status != 404 {
 					return err
 				}
 			}
@@ -262,9 +265,9 @@ func processNotionAudio(ctx context.Context, c *notionClient, r *notionRecord, s
 		err := c.request(ctx, "PATCH", "/blocks/"+r.PageID+"/children", map[string]any{"children": []any{map[string]any{"object": "block", "type": "audio", "audio": map[string]any{"type": "file_upload", "file_upload": map[string]string{"id": r.UploadID}}}}}, &response)
 		if err != nil {
 			var he notionHTTPError
-			if errors.As(err, &he) && he.status >= 400 && he.status < 500 && he.status != 408 {
+			if errors.As(err, &he) && notionCreateDefinitelyRejected(err) {
 				r.AudioAttachUncertain = false
-				if he.status == 404 {
+				if he.status == 404 && !serviceLimited(err) {
 					r.UploadID = ""
 				}
 			}
@@ -293,12 +296,9 @@ func processNotionAudio(ctx context.Context, c *notionClient, r *notionRecord, s
 			return err
 		}
 	}
-	if !reserveNotionAI(s, r.Live.ID, r.DurationSeconds, time.Now()) {
-		r.MeetingStatus = "waiting_for_local_budget"
-		return nil
+	if r.DurationSeconds <= 0 || math.IsNaN(r.DurationSeconds) || math.IsInf(r.DurationSeconds, 0) {
+		return fmt.Errorf("invalid audio duration")
 	}
-
-	reservationIndex := len(s.AIReservations) - 1
 	r.MeetingUncertain = true
 	r.MeetingStatus = "create_uncertain"
 	r.MeetingLanguage = strings.TrimSpace(notionLanguage)
@@ -315,12 +315,14 @@ func processNotionAudio(ctx context.Context, c *notionClient, r *notionRecord, s
 	if err != nil {
 		// Explicit validation/auth/rate-limit rejection did not create a note.
 		if notionCreateDefinitelyRejected(err) {
-			// Only undo this request's reservation. Keep prior and uncertain usage.
-			s.AIReservations = append(s.AIReservations[:reservationIndex], s.AIReservations[reservationIndex+1:]...)
 			r.MeetingUncertain = false
 			r.MeetingStatus = "pending"
+			// Persist the rejection and queue-wide pause together in runNotionSession.
+			if serviceLimited(err) {
+				return err
+			}
 			if saveErr := save(); saveErr != nil {
-				return saveErr
+				return errors.Join(err, saveErr)
 			}
 		}
 		return err
@@ -386,25 +388,6 @@ type notionAIReservation struct {
 	Seconds float64   `json:"seconds"`
 }
 
-func reserveNotionAI(s *notionState, id string, seconds float64, now time.Time) bool {
-	if math.IsNaN(notionAIHours) || math.IsInf(notionAIHours, 0) || notionAIHours <= 0 || seconds <= 0 || math.IsNaN(seconds) || math.IsInf(seconds, 0) {
-		return false
-	}
-	var recent []notionAIReservation
-	var used float64
-	for _, r := range s.AIReservations {
-		if now.Sub(r.At) < 24*time.Hour {
-			recent = append(recent, r)
-			used += r.Seconds
-		}
-	}
-	s.AIReservations = recent
-	if used+seconds > notionAIHours*3600 {
-		return false
-	}
-	s.AIReservations = append(s.AIReservations, notionAIReservation{LiveID: id, At: now, Seconds: seconds})
-	return true
-}
 func notionAudioDuration(ctx context.Context, path string) (float64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

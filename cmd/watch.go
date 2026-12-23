@@ -214,32 +214,11 @@ func pollWatchOwner(ctx context.Context, out io.Writer, owner string, opts watch
 	for _, live := range candidates {
 		fmt.Fprintf(out, "Checking owner %s live %d %s\n", owner, live.numericID, live.Title)
 
-		info, err := fetchLiveInfo(ctx, live.ID)
-		if errors.Is(err, errLiveNotReady) {
-			fmt.Fprintf(out, "Live %d is not ready yet\n", live.numericID)
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-
-		audioPath, err := liveAudioPath(info, live.ID, opts.TestMode)
-		if err != nil {
-			return err
-		}
-		if fileExists(audioPath) {
-			fmt.Fprintf(out, "Audio already exists for live %d: %s\n", live.numericID, audioPath)
-			if err := updateWatchCache(cache, cachePath, owner, live.numericID); err != nil {
-				return err
-			}
-			continue
-		}
-
-		fmt.Fprintf(out, "Downloading live %d\n", live.numericID)
 		if err := runGet(ctx, out, live.ID, downloadOptions{
-			Concurrency: getConcurrency,
-			TestMode:    opts.TestMode,
-			Video:       opts.Video,
+			Concurrency:       getConcurrency,
+			TestMode:          opts.TestMode,
+			Video:             opts.Video,
+			SkipExistingAudio: true,
 		}); err != nil {
 			if errors.Is(err, errLiveNotReady) {
 				fmt.Fprintf(out, "Live %d is not ready yet\n", live.numericID)
@@ -354,9 +333,4 @@ func saveWatchCache(path string, cache watchCache) error {
 		return fmt.Errorf("rename watch cache: %w", err)
 	}
 	return nil
-}
-
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }

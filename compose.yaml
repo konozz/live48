@@ -9,6 +9,8 @@ services:
       POCKET_PA: ${POCKET_PA:?Set POCKET_PA in .env}
       NOTION_TOKEN: ${NOTION_TOKEN:-}
       NOTION_LIVE48_TOKEN: ${NOTION_LIVE48_TOKEN:-}
+      # Preserve an explicit legacy opt-out. Unset means no duration budget.
+      LIVE48_NOTION_AI_HOURS: ${LIVE48_NOTION_AI_HOURS:-}
       NOTION_LANGUAGE: ${NOTION_LANGUAGE:-zh-CN}
       NOTION_DATA_SOURCE_ID: ${NOTION_DATA_SOURCE_ID:-}
       TZ: Asia/Tokyo
@@ -17,7 +19,6 @@ services:
       - --notion=${LIVE48_NOTION:-false}
       - --notion-audio=${LIVE48_NOTION_AUDIO:-false}
       - --notion-upload-only=${LIVE48_NOTION_UPLOAD_ONLY:-false}
-      - --notion-ai-hours=${LIVE48_NOTION_AI_HOURS:-0}
       - --interval
       - ${LIVE48_INTERVAL:-30s}
       - --initial

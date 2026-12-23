@@ -28,6 +28,7 @@ func Execute() {
 }
 
 func init() {
+	rootCmd.PersistentFlags().StringVar(&outputDirFlag, "output-dir", "", "download parent (default: LIVE48_OUTPUT_DIR or ~/Downloads)")
 	rootCmd.PersistentFlags().StringVar(&cfgFile, "config", "", "config file")
 }
 

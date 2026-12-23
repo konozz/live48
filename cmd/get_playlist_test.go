@@ -24,7 +24,7 @@ func TestPlaylistWaitsForEndList(t *testing.T) {
 				if !errors.Is(err, errLiveNotReady) {
 					t.Fatalf("open playlist accepted: %v", err)
 				}
-			} else if err != nil || len(urls) != 1 || urls[0] != server.URL+"/segment.ts" {
+			} else if err != nil || len(urls.sliceURLs) != 1 || urls.segments[0].Duration != 10 || urls.sliceURLs[0] != server.URL+"/segment.ts" {
 				t.Fatalf("closed playlist: %v %v", urls, err)
 			}
 		})

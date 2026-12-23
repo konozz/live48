@@ -9,6 +9,7 @@ require (
 )
 
 require (
+	github.com/esimov/pigo v1.4.6
 	github.com/google/uuid v1.6.0 // indirect
 	github.com/inconshreveable/mousetrap v1.1.0 // indirect
 	github.com/jedib0t/go-pretty/v6 v6.8.3

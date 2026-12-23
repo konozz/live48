@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -40,6 +41,8 @@ type notionRecord struct {
 	MeetingLanguage      string      `json:"meeting_language,omitempty"`
 }
 type notionState struct {
+	ServiceStop *notionServiceStop `json:"service_stop,omitempty"`
+	// Read and preserve historical accounting without using it to schedule work.
 	AIReservations []notionAIReservation    `json:"ai_reservations,omitempty"`
 	DataSource     string                   `json:"data_source"`
 	Owners         watchCache               `json:"owners"`
@@ -53,7 +56,7 @@ type notionClient struct {
 var watchNotion bool
 var notionAudio bool
 var notionUploadOnly bool
-var notionAIHours float64
+var legacyAIHours float64
 var notionLanguage string
 var notionStateFile string
 var notionCmd = &cobra.Command{Use: "notion", Short: "Manage the durable Notion synchronization queue"}
@@ -65,14 +68,8 @@ var notionSyncCmd = &cobra.Command{Use: "sync", Short: "Retry queued entries and
 	if err != nil {
 		return err
 	}
-	return withNotionState(c.source, func(s *notionState, save func() error) error {
-		if err := syncNotion(cmd.Context(), cmd.OutOrStdout(), c, s, save); err != nil {
-			return err
-		}
-		if notionAudio || notionUploadOnly {
-			return syncNotionAudio(cmd.Context(), cmd.OutOrStdout(), c, s, save)
-		}
-		return nil
+	return withNotionSession(c.source, func(s *notionState, save func() error) error {
+		return syncNotionQueue(cmd.Context(), cmd.OutOrStdout(), c, s, save)
 	})
 }}
 var notionStatusCmd = &cobra.Command{Use: "status", Short: "Show queued, completed, and uncertain entries without contacting Notion", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, args []string) error {
@@ -85,6 +82,9 @@ var notionStatusCmd = &cobra.Command{Use: "status", Short: "Show queued, complet
 		return err
 	}
 	return func() error {
+		if stop := s.ServiceStop; stop != nil {
+			fmt.Fprintf(cmd.OutOrStdout(), "Notion paused at %s: %s\n", stop.At.Format(time.RFC3339), stop.Error)
+		}
 		keys := notionKeys(s)
 		for _, key := range keys {
 			r := s.Records[key]
@@ -110,7 +110,8 @@ func init() {
 		language = "zh-CN"
 	}
 	rootCmd.PersistentFlags().StringVar(&notionLanguage, "notion-language", language, "AI transcription language (default zh-CN; auto omits the language hint; overrides NOTION_LANGUAGE)")
-	rootCmd.PersistentFlags().Float64Var(&notionAIHours, "notion-ai-hours", 0, "explicit local AI budget in rolling 24 hours (0 disables AI; maximum 10; excludes other Notion use)")
+	rootCmd.PersistentFlags().Float64Var(&legacyAIHours, "notion-ai-hours", 0, "legacy option")
+	_ = rootCmd.PersistentFlags().MarkDeprecated("notion-ai-hours", "positive values no longer cap AI duration; use --upload-only to defer AI")
 	notionCmd.PersistentFlags().BoolVar(&notionUploadOnly, "upload-only", false, "attach completed audio without starting AI transcription or summaries")
 	watchCmd.Flags().BoolVar(&notionUploadOnly, "notion-upload-only", false, "attach completed audio without AI (requires --notion)")
 	notionCmd.PersistentFlags().BoolVar(&notionAudio, "audio", false, "upload completed audio and generate AI Meeting Notes (requires Notion AI access)")
@@ -123,11 +124,16 @@ func validateNotionAudioOptions() error {
 	if notionAudio && notionUploadOnly {
 		return fmt.Errorf("choose audio with AI or upload-only, not both")
 	}
-	if math.IsNaN(notionAIHours) || math.IsInf(notionAIHours, 0) || notionAIHours < 0 || notionAIHours > 10 {
-		return fmt.Errorf("--notion-ai-hours must be between 0 and 10")
+	if hours, err := strconv.ParseFloat(strings.TrimSpace(os.Getenv("LIVE48_NOTION_AI_HOURS")), 64); notionAudio && err == nil && hours == 0 {
+		return fmt.Errorf("explicit LIVE48_NOTION_AI_HOURS=0 disables AI; use upload-only or remove the legacy setting")
 	}
-	if notionAudio && notionAIHours == 0 {
-		return fmt.Errorf("AI requires an explicit --notion-ai-hours budget (greater than 0 and at most 10); use upload-only to defer AI")
+	if rootCmd.PersistentFlags().Changed("notion-ai-hours") {
+		if math.IsNaN(legacyAIHours) || math.IsInf(legacyAIHours, 0) || legacyAIHours < 0 {
+			return fmt.Errorf("invalid legacy --notion-ai-hours value")
+		}
+		if notionAudio && legacyAIHours == 0 {
+			return fmt.Errorf("explicit --notion-ai-hours=0 disables AI; use upload-only to defer AI")
+		}
 	}
 	return nil
 }
@@ -142,7 +148,10 @@ func newNotionClient() (*notionClient, error) {
 	if strings.ContainsAny(source, "/?#") {
 		return nil, fmt.Errorf("NOTION_DATA_SOURCE_ID must be a data source ID, not a URL")
 	}
-	return &notionClient{token: token, source: source, base: "https://api.notion.com/v1", http: &http.Client{Timeout: 30 * time.Second}}, nil
+	return &notionClient{token: token, source: source, base: "https://api.notion.com/v1", http: &http.Client{Timeout: 30 * time.Second,
+		// Inspect Retry-After on the original response. Never replay a POST on redirect.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}, nil
 }
 func withNotionState(source string, fn func(*notionState, func() error) error) error {
 	path, err := notionQueuePath()
@@ -231,8 +240,21 @@ func enqueueNotion(s *notionState, owner string, lives []historyLive, initial in
 	}
 	return nil
 }
+func syncNotionQueue(ctx context.Context, out io.Writer, c *notionClient, s *notionState, save func() error) error {
+	if err := syncNotion(ctx, out, c, s, save); err != nil {
+		return err
+	}
+	if notionAudio || notionUploadOnly {
+		return syncNotionAudio(ctx, out, c, s, save)
+	}
+	return nil
+}
+
 func runNotionWatch(ctx context.Context, out io.Writer, owners []string, opts watchOptions, c *notionClient) error {
 	return withNotionState(c.source, func(s *notionState, save func() error) error {
+		if s.ServiceStop != nil {
+			fmt.Fprintf(out, "Notion paused: %s\n", s.ServiceStop.Error)
+		}
 		for {
 			for _, owner := range owners {
 				lives, err := fetchHistoryLives(ctx, owner)
@@ -250,18 +272,18 @@ func runNotionWatch(ctx context.Context, out io.Writer, owners []string, opts wa
 					return err
 				}
 			}
-			if err := syncNotion(ctx, out, c, s, save); err != nil {
-				if ctx.Err() != nil {
-					return nil
-				}
-				return err
-			}
-			if notionAudio || notionUploadOnly {
-				if err := syncNotionAudio(ctx, out, c, s, save); err != nil {
-					if ctx.Err() != nil {
-						return nil
+			if s.ServiceStop == nil {
+				err := runNotionSession(s, save, func() error {
+					return syncNotionQueue(ctx, out, c, s, save)
+				})
+				if err != nil {
+					if s.ServiceStop == nil || !serviceLimited(err) {
+						if ctx.Err() != nil {
+							return nil
+						}
+						return err
 					}
-					return err
+					fmt.Fprintf(out, "Notion paused: %v\n", err)
 				}
 			}
 
@@ -276,9 +298,6 @@ func runNotionWatch(ctx context.Context, out io.Writer, owners []string, opts wa
 	})
 }
 
-type notionHTTPError struct{ status int }
-
-func (e notionHTTPError) Error() string { return fmt.Sprintf("Notion HTTP %d", e.status) }
 func (c *notionClient) request(ctx context.Context, method, path string, body any, result any) error {
 	var requestBody io.Reader
 	if body != nil {
@@ -305,8 +324,8 @@ func (c *notionClient) request(ctx context.Context, method, path string, body an
 		return fmt.Errorf("Notion request failed")
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return notionHTTPError{resp.StatusCode}
+	if err = c.responseError(resp); err != nil {
+		return err
 	}
 	if err = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(result); err != nil {
 		return fmt.Errorf("invalid Notion response")
@@ -390,14 +409,16 @@ func syncNotion(ctx context.Context, out io.Writer, c *notionClient, s *notionSt
 				r.PageID = response.ID
 				r.Uncertain = false
 			} else {
-				var he notionHTTPError
-				if errors.As(err, &he) && he.status >= 400 && he.status < 500 && he.status != 408 {
+				if notionCreateDefinitelyRejected(err) {
 					r.Uncertain = false
 				}
 				if err == nil {
 					err = fmt.Errorf("Notion create response omitted page ID")
 				}
 			}
+		}
+		if serviceLimited(err) {
+			return fmt.Errorf("live %s: %w", id, err)
 		}
 		r.Attempts++
 		delay := time.Minute * time.Duration(1<<min(r.Attempts-1, 6))
