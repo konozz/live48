@@ -158,6 +158,13 @@ func frameName(seconds float64) string {
 }
 
 func saveVisuals(ctx context.Context, dir, id string, info liveInfo, ts []string, lrc string) error {
+	return saveVisualSamples(ctx, dir, id, info, ts, lrc, frameSamples(info.segments[:len(ts)]))
+}
+
+func saveVisualSamples(ctx context.Context, dir, id string, info liveInfo, ts []string, lrc string, samples []frameSample) error {
+	if len(ts) == 0 || ts[0] == "" || len(samples) == 0 || samples[0].index != 0 {
+		return fmt.Errorf("first segment required to identify the video stream")
+	}
 	dest := filepath.Join(dir, "visuals")
 	if st, err := os.Stat(dest); err == nil && st.IsDir() {
 		// An interrupted audio merge can resume after the visual directory was published.
@@ -183,14 +190,14 @@ func saveVisuals(ctx context.Context, dir, id string, info liveInfo, ts []string
 		if err != nil {
 			return err
 		}
-		if err := extractFrames(ctx, stage, ts, info.segments[:len(ts)], cues); err != nil {
+		if err := extractFrames(ctx, stage, ts, info.segments[:len(ts)], cues, samples); err != nil {
 			return err
 		}
 	}
 	return os.Rename(stage, dest)
 }
 
-func extractFrames(ctx context.Context, dir string, ts []string, segments []segmentTime, cues []float64) error {
+func extractFrames(ctx context.Context, dir string, ts []string, segments []segmentTime, cues []float64, samples []frameSample) error {
 	thumbs, stills := filepath.Join(dir, "thumbnails"), filepath.Join(dir, "stills")
 	for _, d := range []string{thumbs, stills} {
 		if err := os.Mkdir(d, 0700); err != nil {
@@ -205,16 +212,9 @@ func extractFrames(ctx context.Context, dir string, ts []string, segments []segm
 	frames := make([]frame, len(ts))
 	g, work := errgroup.WithContext(ctx)
 	g.SetLimit(4)
-	// Use the independent opening frame of the nearest segment every six seconds.
-	next := 0.0
-	for i, s := range segments {
-		if i+1 < len(ts) && (s.Start+segments[i+1].Start)/2 < next {
-			continue
-		}
-		thumb := int(next)%30 == 0
-		for next <= s.Start+s.Duration/2 {
-			next += 6
-		}
+	for _, sample := range samples {
+		i, thumb := sample.index, sample.thumb
+		s := segments[i]
 		g.Go(func() error {
 			name := frameName(s.Start)
 			path := filepath.Join(tmp, name)
@@ -258,4 +258,26 @@ func extractFrames(ctx context.Context, dir string, ts []string, segments []segm
 		}
 	}
 	return nil
+}
+
+type frameSample struct {
+	index int
+	thumb bool
+}
+
+func frameSamples(segments []segmentTime) []frameSample {
+	var samples []frameSample
+	// Use the independent opening frame of the nearest segment every six seconds.
+	next := 0.0
+	for i, s := range segments {
+		if i+1 < len(segments) && (s.Start+segments[i+1].Start)/2 < next {
+			continue
+		}
+		thumb := int(next)%30 == 0
+		for next <= s.Start+s.Duration/2 {
+			next += 6
+		}
+		samples = append(samples, frameSample{i, thumb})
+	}
+	return samples
 }

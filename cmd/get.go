@@ -48,6 +48,7 @@ func (e liveNotReadyError) Unwrap() error {
 }
 
 type downloadOptions struct {
+	Prefetch          bool
 	Concurrency       int
 	TestMode          bool
 	Burn              bool
@@ -56,6 +57,7 @@ type downloadOptions struct {
 }
 
 var (
+	getPrefetch    bool
 	getConcurrency int
 	getTestMode    bool
 	getBurn        bool
@@ -68,6 +70,7 @@ var getCmd = &cobra.Command{
 	Args:  cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runGet(cmd.Context(), cmd.OutOrStdout(), args[0], downloadOptions{
+			Prefetch:    getPrefetch,
 			Concurrency: getConcurrency,
 			TestMode:    getTestMode,
 			Burn:        getBurn,
@@ -78,6 +81,7 @@ var getCmd = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(getCmd)
+	getCmd.Flags().BoolVar(&getPrefetch, "prefetch-only", false, "cache TS segments without merging or extracting images")
 	getCmd.Flags().IntVarP(&getConcurrency, "concurrency", "c", 100, "number of ts segments to download concurrently")
 	getCmd.Flags().BoolVar(&getTestMode, "test", false, "test mode: download only the first 10 ts segments and add -test to output names")
 	getCmd.Flags().BoolVar(&getBurn, "burn", false, "run burn after the download finishes")
@@ -121,6 +125,9 @@ func reuseDownload(ctx context.Context, out io.Writer, dir string, opts download
 }
 
 func runGet(ctx context.Context, out io.Writer, liveID string, opts downloadOptions) error {
+	if opts.Prefetch && (opts.Video || opts.Burn || opts.TestMode) {
+		return fmt.Errorf("--prefetch-only requires a normal replay without --video, --burn or --test")
+	}
 	if opts.Burn && !opts.Video {
 		return fmt.Errorf("--burn requires --video because burning danmaku needs an mp4 input")
 	}
@@ -187,6 +194,11 @@ func runGet(ctx context.Context, out io.Writer, liveID string, opts downloadOpti
 	if err != nil {
 		return err
 	}
+	if opts.Prefetch {
+
+		fmt.Fprintln(out, "Segments cached")
+		return nil
+	}
 
 	mp4Path := filepath.Join(outputDir, outputBase+".mp4")
 	audioPath := filepath.Join(outputDir, outputBase+".m4a")
@@ -201,6 +213,7 @@ func runGet(ctx context.Context, out io.Writer, liveID string, opts downloadOpti
 		}
 	}
 
+	fmt.Fprintln(out, "Processing segments")
 	if err := saveVisuals(ctx, outputDir, liveID, info, tsFiles, lrcPath); err != nil {
 		return fmt.Errorf("save visuals: %w", err)
 	}
@@ -313,8 +326,12 @@ func fetchPlaylistSegments(ctx context.Context, playlistURL string) (*playlistDa
 		return nil, fmt.Errorf("get playlist failed: status %d", resp.StatusCode)
 	}
 
+	return parsePlaylist(resp.Body, playlistURL)
+}
+
+func parsePlaylist(body io.Reader, playlistURL string) (*playlistData, error) {
 	var raw bytes.Buffer
-	playlist, listType, err := m3u8.DecodeFrom(io.TeeReader(resp.Body, &raw), true)
+	playlist, listType, err := m3u8.DecodeFrom(io.TeeReader(body, &raw), true)
 	if err != nil {
 		return nil, fmt.Errorf("decode playlist: %w", err)
 	}
@@ -412,6 +429,9 @@ func downloadSegments(ctx context.Context, urls []string, outputDir string, conc
 	g, ctx := errgroup.WithContext(ctx)
 	g.SetLimit(concurrency)
 	for _, segment := range pending {
+		if ctx.Err() != nil {
+			break
+		}
 		g.Go(func() error {
 			if err := downloadFile(ctx, segment.url, segment.path); err != nil {
 				return err
@@ -437,6 +457,10 @@ func downloadFile(ctx context.Context, rawURL string, filePath string) error {
 		if err != nil {
 			lastErr = err
 		} else {
+			if resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 429 || resp.StatusCode == 478 || (resp.StatusCode != 200 && resp.Header.Get("Retry-After") != "") {
+				resp.Body.Close()
+				return fmt.Errorf("download refused: HTTP status %d (Retry-After %q)", resp.StatusCode, resp.Header.Get("Retry-After"))
+			}
 			err = writeResponseBody(resp, rawURL, filePath)
 			if err == nil {
 				return nil

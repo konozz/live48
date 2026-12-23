@@ -6,6 +6,7 @@ Commands:
 
 - `list` lists recent live records for an owner
 - `get` saves audio, available danmaku, replay metadata and stills
+- `visuals` adds stills to an existing completed recording
 - `clip` retrieves a replay interval using a fresh playlist
 - `watch` monitors owners and downloads newly available lives
 - `burn` turns that `.lrc` into an `.ass` subtitle file and burns it into the video
@@ -132,6 +133,62 @@ file names and clip intervals all use cumulative EXTINF durations. Remuxed
 audio and wall-clock LRC times can drift from this timeline. Use the nearest
 thumbnail to locate a scene before clipping. Existing recordings are skipped. Test mode
 retains the original playlist but only indexes the sample.
+
+### Add stills to an existing recording
+
+```sh
+go run . visuals <liveid> --prefix-bytes 262144
+```
+
+The recording must have a nonempty M4A and a matching completion marker. If two
+folders share an ID, pass `--archive-dir /path/to/recording` under the configured
+output parent. The command uses the existing LRC when available. It leaves audio,
+video and danmaku untouched and skips recordings with an existing visual index.
+
+The command samples the same segments as `get`, with 100 concurrent requests.
+By default it fetches each sampled segment in full. The optional byte limit asks
+for the beginning of each segment and falls back to the whole segment if the
+first video packet sequence cannot be isolated. The saved playlist and timeline
+still cover the whole replay. Use `--proxy http://127.0.0.1:8080` to route metadata,
+playlist and segment requests through the same proxy without direct fallback.
+
+The default segment timeout is 120 seconds with no retries. To reduce the
+wait for a stalled segment, use `--segment-timeout 25s --segment-retries 2`.
+Up to three retries are allowed for timeouts, interrupted transfers and HTTP
+502 or 504 without Retry-After. Retries stay on the same route. A refusal or
+rate limit stops the job. Check the cause before resuming.
+
+By default every planned sample is required. `--allow-missing-percent 2` allows
+up to 2% of the planned samples, rounded down, to be omitted after transient
+request failures exhaust the configured attempts. The first segment is always
+required. Access refusals and rate limits stop the job regardless of this option.
+When samples are omitted, `visuals/missing-samples.json` records the planned
+sample count and zero-based missing segment numbers in the full playlist.
+The original timeline and thumbnail schedule are preserved.
+
+Rerunning the same command reuses finished segments from
+`.visuals-cache/<liveid>/` under the output parent. Once extraction succeeds the
+command publishes `visuals/` as a unit and removes the temporary cache.
+
+### Overlap two replays
+
+For a list of ended Live IDs, run
+`python3 scripts/lookahead.py get ID1 ID2 ID3` or
+`python3 scripts/lookahead.py visuals ID1 ID2 ID3 --prefix-bytes 262144`.
+The script expects a local `./live48` binary and exits on failure.
+
+For custom queues, while replay A prints `Processing segments` (get) or `Extracting frames`
+(visuals), start **one** lookahead job for replay B in the same output root:
+
+- For audio and chat, run `live48 get B --prefetch-only` to stage the TS files.
+- For existing audio, run `live48 visuals B --prefetch-only` with the same
+  archive directory and sampling options as the subsequent visuals command.
+
+Wait for both commands to succeed before running B without `--prefetch-only`.
+The normal command refreshes the playlist and reuses cached segments. Only
+the normal run creates final outputs. Keep enough disk space for both replays.
+Stop on access refusals or rate limits. Do not combine get prefetch with
+`--test`, `--video` or `--burn`.
 
 ### Optional MediaPipe still selection
 
